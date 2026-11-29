@@ -192,10 +192,13 @@ floor at the measured ~290 GB/s is ~11 ms/token. The engine runs at ~15.9 ms; ll
   after about 20 tokens and stays coherent. This model reacts to cache precision more than the usual 8-bit-cache experience
   suggests: the same check run token by token flips one prediction inside the prompt (KL 2.9), and in simulation
   (`INK_KVQ=kbits,vbits inkling check`, which rounds the fp16 cache in place) even 12 bits per value flip two of 61.
-- Two sequences can be decoded together (`inkling duo`): one model, one weight read per projection for both rows, with
-  per-sequence K/V, conv state, routing and attention. Aggregate decode throughput rises by less than 2x because attention
-  over each sequence's own K/V does not batch. The exact fp16 cache caps it at 2 x 32k on a 16 GB machine: 2 x 64k needs
-  4.2 GiB of cache on top of the 8.2 GiB of weights and the GPU fails the command buffer with `Insufficient Memory`.
+- Two sequences can be decoded together (`inkling duo`): one model, one weight read per dense projection, two-row
+  decode attention (`k_attn_q1_2`), and per-sequence K/V, conv state and routing. Default MoE stays per row; the optional
+  union-expert path (`INK_DUO_UNION=1`) is exact but slower on this M1 (21.8 vs 27.0 t/s at 1k, 23.6 vs 28.8 at 32k),
+  so it is not the default. `INK_DUO_ATTN1=1` selects the old per-row attention; two-row attention is exact and neutral
+  at 1k/32k. Measured: 5.6k 25.2 t/s aggregate, 2 x 32k 28.3 t/s, byte-identical streams. The exact fp16 cache caps it
+  at 2 x 32k on 16 GB: 2 x 64k/48k needs more cache than fits and the GPU fails the command buffer with
+  `Insufficient Memory`.
 
 ## Layout
 

@@ -85,7 +85,7 @@ pub const KERNELS: &[&str] = &[
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
     "k_probe", "k_probe2", "k_dot_probe", "k_down_probe", "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_attn_b8", "k_attn_b1", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
-    "k_touch", "k_mv2",
+    "k_touch", "k_mv2", "k_moe_union", "k_moe_gu2", "k_moe_down2", "k_attn_q1_2", "k_attn_combine2",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -152,6 +152,7 @@ struct MoeArgs {
     dn_lo: u32, dn_hi: u32, dn_expert_bytes: u32, dn_row_bytes: u32,
     dn_type: u32, out_off: u32, res_off: i32, cs_off: u32,
     convw_off: u32, pad: [u32; 3],
+    u_id: u32, u_w0: u32, u_w1: u32, u_cnt: u32, sel0: u32,
 }
 
 // ---- prefill arg structs (mirror prefill.metal)
@@ -178,6 +179,21 @@ struct CtrlGfArgs { t: u32, njobs: u32, pad: [u32; 2], job: [CtrlGfJob; 4] }
 struct CtrlBArgs { n: u32, pad: [u32; 3], job: [CtrlBJob; 4] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct GemmArgs { nseg: u32, t: u32, pad: [u32; 2], seg: [GSeg; 10] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct Moe2Args {
+    u_id: u32, u_w0: u32, u_w1: u32, u_cnt: u32, sel0: u32, sel1: u32,
+    x0: u32, x1: u32, act0: u32, act1: u32,
+    gu_lo: u32, gu_hi: u32, gu_expert_bytes: u32, gu_row_bytes: u32, gu_type: u32,
+    dn_lo: u32, dn_hi: u32, dn_expert_bytes: u32, dn_row_bytes: u32, dn_type: u32,
+    out0: u32, out1: u32, res0: i32, res1: i32, cs0: u32, cs1: u32, convw_off: u32,
+    beta: f32, lbeta: f32, pad: [u32; 2],
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct UnionArgs { sel0: u32, sel1: u32, u_id: u32, u_w0: u32, u_w1: u32, u_cnt: u32, pad: [u32; 2] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QAttn2Args { q: [QAttnArgs; 2] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct Combine2Args { r: [CombineArgs; 2] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct MoeGemmArgs {
     w_lo: u32, w_hi: u32, expert_bytes: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, x_off: u32,
@@ -317,8 +333,10 @@ pub struct Arena {
     pub q: u32, pub gate: u32, pub k: u32, pub v: u32, pub rel: u32, pub sink: u32, pub kdyn: u32, pub vdyn: u32,
     pub attn_g: u32, pub inp: [u32; 3], pub msg: [u32; 4], pub cin: [u32; 3], pub ctrlg: [u32; 4], pub ssp: [u32; 4],
     pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub q1q: u32, pub q1r: u32, pub slogits: u32, pub samax: u32, pub logits: u32, pub amax: u32, pub total: u32,
-    /// independent sequences the arena holds side by side (every per-token array is [row][len]; `part` is shared)
-    pub rows: usize, pub vocab_pad: usize,
+    /// union of the two rows' routed experts, reused for one layer at a time
+    pub u_id: u32, pub u_w0: u32, pub u_w1: u32, pub u_cnt: u32,
+    /// independent sequences the arena holds side by side (every per-token array is [row][len])
+    pub rows: usize, pub vocab_pad: usize, pub part_len: usize,
 }
 /// one row of the decode arena: the per-token arrays of one sequence
 #[derive(Clone, Copy, Default)]
@@ -337,7 +355,8 @@ impl Arena {
     /// (the rows attend one after another).
     fn new(max_split: usize, vocab_pad: usize, rows: usize) -> Arena {
         struct Lay { o: u32, rows: usize }
-        impl Lay { fn t(&mut self, n: usize) -> u32 { let r = self.o; self.o += (((n * self.rows) + 63) / 64 * 64) as u32; r } }
+        impl Lay { fn t(&mut self, n: usize) -> u32 { let r = self.o; self.o += (((n * self.rows) + 63) / 64 * 64) as u32; r }
+                   fn f(&mut self, n: usize) -> u32 { let r = self.o; self.o += ((n + 63) / 64 * 64) as u32; r } }
         let mut l = Lay { o: (N_VEC * E * rows) as u32, rows };
         let q = l.t(NH * HD); let gate = l.t(NH * HD); let k = l.t(NKV * HD); let v = l.t(NKV * HD);
         let rel = l.t(NH * NREL); let sink = l.t(NH); let kdyn = l.t(32); let vdyn = l.t(32);
@@ -349,15 +368,17 @@ impl Arena {
         let ssp = [l.t(128), l.t(128), l.t(128), l.t(128)];
         let cat = [l.t(2 * E), l.t(2 * E), l.t(2 * E), l.t(2 * E)];
         let fin = l.t(E); let finc = l.t(E); let fout = l.t(E);
-        let rlog = l.t(NEXP); let sel = l.t(2 * TOPK); let sel_log = l.t(64 * 16); let act = l.t(TOPK * FF);
-        // the attention split partials are shared by the rows (they attend one after another)
-        let part = { let r = l.o; l.o += ((NH * max_split * (HD + 2) + 63) / 64 * 64) as u32; r };
+        let rlog = l.t(NEXP); let sel = l.t(2 * TOPK); let sel_log = l.t(64 * 16); let act = l.t(2 * TOPK * FF);
+        // per-row attention split partials: the two rows can attend concurrently
+        let part_len = NH * max_split * (HD + 2);
+        let part = l.t(part_len);
         let q1q = l.t(NH * HD); let q1r = l.t(NH * NREL);
         let slogits = l.t(((MAX_SPEC + 1).max(rows)) * vocab_pad);
         let samax = l.t(((MAX_SPEC + 1).max(rows)) * 2 * 256);
         let logits = l.t(vocab_pad);
         let amax = l.t(2 * 256);
-        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, q1q, q1r, slogits, samax, logits, amax, total: l.o, rows, vocab_pad }
+        let u_id = l.f(2 * TOPK); let u_w0 = l.f(2 * TOPK); let u_w1 = l.f(2 * TOPK); let u_cnt = l.f(1);
+        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, q1q, q1r, slogits, samax, logits, amax, total: l.o, rows, vocab_pad, part_len, u_id, u_w0, u_w1, u_cnt }
     }
     pub fn vec(i: usize) -> u32 { (i * E) as u32 }
     /// row `row`'s copy of a per-token array: `off` is row 0's offset
@@ -373,8 +394,8 @@ impl Arena {
                inp: self.inp.map(|o| n(o, E)), msg: self.msg.map(|o| n(o, E)), cin: self.cin.map(|o| n(o, E)),
                ctrlg: self.ctrlg.map(|o| n(o, 64)), ssp: self.ssp.map(|o| n(o, 128)), cat: self.cat.map(|o| n(o, 2 * E)),
                fin: n(self.fin, E), finc: n(self.finc, E), fout: n(self.fout, E), rlog: n(self.rlog, NEXP),
-               sel: n(self.sel, 2 * TOPK), sel_log: n(self.sel_log, 64 * 16), act: n(self.act, TOPK * FF),
-               part: self.part, q1q: n(self.q1q, NH * HD), q1r: n(self.q1r, NH * NREL),
+               sel: n(self.sel, 2 * TOPK), sel_log: n(self.sel_log, 64 * 16), act: n(self.act, 2 * TOPK * FF),
+               part: n(self.part, self.part_len), q1q: n(self.q1q, NH * HD), q1r: n(self.q1r, NH * NREL),
                logits: n(self.logits, self.vocab_pad), amax: n(self.amax, 2 * 256) }
     }
 }
@@ -2393,7 +2414,7 @@ impl Engine {
             act_off: ar.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
             dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
             dn_type: l.dn.ty, out_off: Arena::vec(out), res_off: Arena::vec(mid) as i32, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
-            convw_off: l.ffn_post_conv, pad: [0; 3],
+            convw_off: l.ffn_post_conv, pad: [0; 3], ..Default::default()
         };
         // ---- experts
         self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
@@ -2521,7 +2542,9 @@ impl Engine {
             segs.push(Self::seg2(vp, xin[0][2], xin[1][2], a[0].vdyn, a[1].vdyn));
         }
         self.mv2(e, C_QKV, &segs);
-        // ---- K/V conv + cache write, state update and attention: per sequence
+        // ---- K/V conv + cache write and state update per sequence; one two-row attention launch
+        let mut qa = [QAttnArgs::default(); 2];
+        let mut ns = [0usize; 2];
         for r in 0..2 {
             let a = &a[r];
             let p = pos[r];
@@ -2543,15 +2566,25 @@ impl Engine {
             let su = StateArgs { x_off: a.v, ldx: (NKV * HD) as u32, cs_off: cs(r) + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: 1, hist_off: 0, hist_stride: 0, pad: 0 };
             self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
             let kps = Self::split_kps(nkeys);
-            let nsplit = nkeys.div_ceil(kps);
-            let qa = QAttnArgs {
+            ns[r] = nkeys.div_ceil(kps);
+            qa[r] = QAttnArgs {
                 pos: p as u32, nkeys: nkeys as u32, first_pos: (p + 1 - nkeys) as u32, ring: l.swa as u32,
                 cap, k_base: kb, v_base: vb, qp_off: a.q1q, rp_off: a.q1r, sink_off: a.sink, part_off: a.part,
-                relbias_w: l.rel_bias, kps: kps as u32, nsplit: nsplit as u32, sp0: 0, kpos0: 0, ..Default::default()
+                relbias_w: l.rel_bias, kps: kps as u32, nsplit: ns[r] as u32, sp0: 0, kpos0: 0, ..Default::default()
             };
-            self.go(e, C_ATTN, "k_attn_q1", &qa, (nsplit, NKV, 1), 128);
-            let ca = CombineArgs { part_off: a.part, nsplit: nsplit as u32, gate_off: a.gate, out_off: a.attn_g, sink_off: a.sink };
-            self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
+        }
+        if std::env::var("INK_DUO_ATTN1").is_ok() {
+            for r in 0..2 {
+                self.go(e, C_ATTN, "k_attn_q1", &qa[r], (ns[r], NKV, 1), 128);
+                let ca = CombineArgs { part_off: a[r].part, nsplit: ns[r] as u32, gate_off: a[r].gate, out_off: a[r].attn_g, sink_off: a[r].sink };
+                self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
+            }
+        } else {
+            let maxn = ns[0].max(ns[1]);
+            self.go(e, C_ATTN, "k_attn_q1_2", &QAttn2Args { q: qa }, (maxn, NKV, 2), 128);
+            let ca = Combine2Args { r: [CombineArgs { part_off: a[0].part, nsplit: ns[0] as u32, gate_off: a[0].gate, out_off: a[0].attn_g, sink_off: a[0].sink },
+                                             CombineArgs { part_off: a[1].part, nsplit: ns[1] as u32, gate_off: a[1].gate, out_off: a[1].attn_g, sink_off: a[1].sink }] };
+            self.go(e, C_COMB, "k_attn_combine2", &ca, (NH, 2, 1), 128);
         }
         // ---- output projection + post-conv (+ residual): one weight read, per-row conv state in the epilogue
         let block_start = ip % BLOCK == 0;
@@ -2588,26 +2621,43 @@ impl Engine {
         // ---- router: one weight read, then top-k per row
         self.mv2(e, C_ROUTER, &[Self::seg2_pb(l.router, NEXP as u32, E as u32, xoff[0], xoff[1], a[0].rlog, a[1].rlog)]);
         for r in 0..2 {
-            let ta = MoeArgs { logits_off: a[r].rlog, bias_off: l.exp_bias, sel_off: sel_at(r), wscale: self.wscale, ..Default::default() };
+            let ta = MoeArgs { logits_off: a[r].rlog, bias_off: l.exp_bias, sel_off: sel_at(r), wscale: self.wscale,
+                               u_id: ar.u_id, u_w0: ar.u_w0, u_w1: ar.u_w1, u_cnt: ar.u_cnt,
+                               sel0: 0, ..Default::default() };
             self.go(e, C_ROUTER, "k_topk", &ta, (1, 1, 1), 32);
         }
-        // ---- experts, per row (the routed expert weights are read per token; the two rows' experts are not shared)
+        // ---- experts: one union list, one weight read per distinct expert, both rows in the same tiles
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
-        for r in 0..2 {
-            let a = &a[r];
-            let ma = MoeArgs {
-                logits_off: a.rlog, bias_off: l.exp_bias, sel_off: sel_at(r), x_off: xoff[r],
-                norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
-                gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes, gu_type: l.gu.ty,
-                act_off: a.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
-                dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
-                dn_type: l.dn.ty, out_off: ar.vecr(out, r), res_off: ar.vecr(mid, r) as i32,
-                cs_off: cs(r) + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv, pad: [0; 3],
-            };
-            self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
-            self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
+        if std::env::var("INK_DUO_UNION").is_err() {
+            for r in 0..2 {
+                let a = &a[r];
+                let ma = MoeArgs {
+                    logits_off: a.rlog, bias_off: l.exp_bias, sel_off: sel_at(r), x_off: xoff[r],
+                    norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
+                    gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes, gu_type: l.gu.ty,
+                    act_off: a.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                    dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
+                    dn_type: l.dn.ty, out_off: ar.vecr(out, r), res_off: ar.vecr(mid, r) as i32,
+                    cs_off: cs(r) + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv, pad: [0; 3], ..Default::default()
+                };
+                self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
+                self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
+            }
+            self.last_out.set(out); self.last_mid.set(mid);
+            return out;
         }
+        let ma = Moe2Args {
+            u_id: ar.u_id, u_w0: ar.u_w0, u_w1: ar.u_w1, u_cnt: ar.u_cnt, sel0: sel_at(0), sel1: sel_at(1),
+            x0: xoff[0], x1: xoff[1], act0: a[0].act, act1: a[1].act,
+            gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes, gu_type: l.gu.ty,
+            dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
+            dn_type: l.dn.ty, out0: ar.vecr(out, 0), out1: ar.vecr(out, 1), res0: ar.vecr(mid, 0) as i32, res1: ar.vecr(mid, 1) as i32,
+            cs0: cs(0) + ((2 * NKV * HD + E) * 3) as u32, cs1: cs(1) + ((2 * NKV * HD + E) * 3) as u32,
+            convw_off: l.ffn_post_conv, beta: self.situ_beta, lbeta: self.situ_lbeta, pad: [0; 2],
+        };
+        self.go(e, C_GU, "k_moe_gu2", &ma, (FF / 4, 2 * TOPK, 1), 128);
+        self.go(e, C_DOWN, "k_moe_down2", &ma, (E / 4, 1, 1), 64);
         self.last_out.set(out); self.last_mid.set(mid);
         out
     }
@@ -2971,7 +3021,7 @@ impl Engine {
                 act_off: b.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
                 dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
                 dn_type: l.dn.ty, out_off: sh(vo(out), E), res_off: sh(vo(mid), E) as i32,
-                cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv, pad: [0; 3],
+                cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv, pad: [0; 3], ..Default::default()
             };
             self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
             self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
