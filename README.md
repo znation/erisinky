@@ -34,6 +34,13 @@ generation, bit-identical output), `--kv8` (half-size 8-bit K/V cache, not exact
 `-m model.gguf` (default: LM Studio's Inkling-2-Mini Q4_K_M). Requires macOS with Metal 4
 (M5 neural accelerators are used for prefill GEMMs and prefill attention).
 
+`--kv-save PATH` / `--kv-load PATH` persist the post-prefill session (K/V cache, conv state, token buffer and last
+logits) so a long prompt is prefilled once and reused: `run ... --kv-save p64.snap`, then `run ... --kv-load p64.snap`
+instead of prefilling. Restore rejects a snapshot from a different model, context length or cache width (and a prompt
+that does not match the saved tokens) rather than silently reusing it; it is exact, i.e. the greedy output is
+byte-identical. The K/V cache dominates the file (a 64K fp16 snapshot is ~2.2 GiB and restores in ~1.1 s on an M1 Pro).
+Not available with `--kv-disk` or `INK_SPEC`, whose extra state is not snapshotted.
+
 ## The model (what had to be implemented)
 
 Inkling 2 Mini is not a standard transformer. Per token: 24 physical layers, of which the middle 12 run **3 times**

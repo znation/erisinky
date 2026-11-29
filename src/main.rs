@@ -12,6 +12,7 @@ use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use sampler::Sampler;
 use session::{Renderer, Session};
 use std::io::{BufRead, Write};
+use std::time::Instant;
 use tokenizer::Tokenizer;
 
 const DEFAULT_MODEL: &str = "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
@@ -40,11 +41,14 @@ options:
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
+  --kv-save PATH    after the prefill, save the session (K/V + conv state + tokens) so `--kv-load` can skip it
+  --kv-load PATH    restore a saved session instead of prefilling; the prompt (if given) must match the snapshot
   --raw             do not apply the chat template; print special tokens";
 
 struct Opts {
     model: String, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
-    system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
+    system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool, prompt_set: bool,
+    kv_save: Option<String>, kv_load: Option<String>,
 }
 
 fn parse() -> (String, Opts) {
@@ -53,13 +57,16 @@ fn parse() -> (String, Opts) {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut o = Opts { model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
-                       temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
+                       temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false, prompt_set: false,
+                       kv_save: None, kv_load: None };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
             "-m" | "--model" => o.model = v(),
-            "-p" | "--prompt" => o.prompt = v(),
-            "-f" | "--file" => o.prompt = std::fs::read_to_string(v()).expect("read prompt file"),
+            "-p" | "--prompt" => { o.prompt = v(); o.prompt_set = true; }
+            "-f" | "--file" => { o.prompt = std::fs::read_to_string(v()).expect("read prompt file"); o.prompt_set = true; }
+            "--kv-save" => o.kv_save = Some(v()),
+            "--kv-load" => o.kv_load = Some(v()),
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
             "--raw" => o.raw = true,
@@ -81,6 +88,8 @@ fn parse() -> (String, Opts) {
         }
     }
     if o.seed == 0 { o.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64; }
+    if o.kv_save.is_some() && o.kv_load.is_some() { eprintln!("--kv-save and --kv-load are mutually exclusive"); std::process::exit(2); }
+    if (o.kv_save.is_some() || o.kv_load.is_some()) && cmd != "run" { eprintln!("--kv-save/--kv-load are only supported by `run`"); std::process::exit(2); }
     (cmd, o)
 }
 
@@ -110,17 +119,49 @@ fn run(o: &Opts) {
     if std::env::var("INK_KV_PREALLOC").is_ok() { eng.reserve(o.ctx, false); }     // dev: no cache growth (to compare against)
     let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
-    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
-    let toks = tk.encode(&text, true);
-    eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
-    let first = sess.prefill(&toks);
     let mut out = std::io::stdout();
     let mut r = Renderer::new(!o.hide_thinking, o.raw);
+    let first = if let Some(path) = &o.kv_load {
+        // restore the post-prefill session and skip the prefill entirely
+        let t0 = Instant::now();
+        sess.load_snapshot(path).unwrap_or_else(|e| { eprintln!("[inkling] cannot restore {path}: {e}"); std::process::exit(1); });
+        let restore = t0.elapsed();
+        if o.prompt_set {
+            let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+            let want = tk.encode(&text, true);
+            let got: Vec<u32> = (0..sess.n_past).map(|i| eng.token_at(i)).collect();
+            if want != got {
+                eprintln!("[inkling] {path}: the prompt does not match the snapshot ({} tokens encoded, {} in the snapshot)",
+                          want.len(), got.len());
+                std::process::exit(1);
+            }
+        }
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        eprintln!("[inkling] restored {:.0} MiB session snapshot in {:.0} ms: {} tokens, {}",
+                  size as f64 / 1048576.0, restore.as_secs_f64() * 1e3, sess.n_past, kv_note(&eng, sess.n_past));
+        sess.restored_first()
+    } else {
+        let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+        let toks = tk.encode(&text, true);
+        eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
+        let first = sess.prefill(&toks);
+        if let Some(path) = &o.kv_save {
+            let t0 = Instant::now();
+            let bytes = sess.save_snapshot(path).unwrap_or_else(|e| { eprintln!("[inkling] cannot save {path}: {e}"); std::process::exit(1); });
+            let save = t0.elapsed();
+            eprintln!("[inkling] saved session snapshot {path}: {:.0} MiB in {:.0} ms ({} tokens, {})",
+                      bytes as f64 / 1048576.0, save.as_secs_f64() * 1e3, sess.n_past, kv_note(&eng, sess.n_past));
+        }
+        first
+    };
     sess.generate(first, o.n, &mut sampler, |t| { if !o.quiet { r.push(&tk, t, &mut out); } true });
     r.end(&mut out);
     let s = sess.stats;
-    eprintln!("\n[inkling] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{} | {} at {} tokens",
-              s.prompt_tokens, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64(), s.gen_tokens, s.gen_tokens as f64 / s.gen_time.as_secs_f64(),
+    let prompt = if s.prompt_tokens > 0 {
+        format!("prompt {} tok @ {:.1} tok/s", s.prompt_tokens, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64())
+    } else { "prompt restored from snapshot".to_string() };
+    eprintln!("\n[inkling] {prompt} | generated {} tok @ {:.2} tok/s{} | {} at {} tokens",
+              s.gen_tokens, s.gen_tokens as f64 / s.gen_time.as_secs_f64(),
               if sampler.greedy() { " (greedy)" } else { "" }, kv_note(&eng, sess.n_past), sess.n_past);
 }
 

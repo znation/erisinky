@@ -4,6 +4,7 @@ use crate::gguf::*;
 use crate::metal::*;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::cell::{Cell, RefCell};
+use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 
 pub const E: usize = 2304;
@@ -688,6 +689,8 @@ impl Engine {
 
     // ======================================================================== disk tier of the K/V cache (--kv-disk)
     pub fn tier_on(&self) -> bool { self.tier.as_ref().is_some_and(|t| t.on.get()) }
+    /// `--kv-disk` is in effect (even if this context is still small enough to stay in memory)
+    pub fn tier_configured(&self) -> bool { self.tier.is_some() }
     fn kind_bufs(&self, kind: usize) -> (&RefCell<Buf>, &Cell<usize>, usize) {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         if kind == 0 { (&self.kv_swa, &self.swa_cap, n_swa) } else { (&self.kv_full, &self.full_cap, N_SLOT - n_swa) }
@@ -1619,6 +1622,82 @@ impl Engine {
 
     pub fn logits(&self) -> &[f32] {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
+    }
+
+    // ======================================================================== session snapshot: raw K/V + conv state save/restore
+    /// identity of the loaded model and the cache layout: a snapshot is only valid for the same value
+    pub fn model_id(&self) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        let mut mix = |x: u64| { h ^= x; h = h.wrapping_mul(0x100000001b3); };
+        mix(self.g.file_len as u64);
+        mix(self.n_vocab as u64);
+        mix(self.softcap.to_bits() as u64);
+        for v in [E, N_PHYS, NEXP, TOPK, EXT, N_SLOT, NCH, NH, NKV, HD] { mix(v as u64); }
+        for k in ["general.architecture", "general.name", "general.basename", "general.size_label"] {
+            match self.g.kv.get(k) {
+                Some(Value::S(s)) => { for b in s.as_bytes() { mix(*b as u64); } }
+                Some(Value::U(v)) => mix(*v),
+                Some(Value::I(v)) => mix(*v as u64),
+                _ => mix(0x9e3779b97f4a7c15),
+            }
+        }
+        match self.g.kv.get("general.file_type") { Some(Value::U(v)) => mix(*v), Some(Value::I(v)) => mix(*v as u64), _ => mix(0) }
+        h
+    }
+    /// (sliding-window capacity, full-attention capacity) of the K/V cache, in positions
+    pub fn kv_caps(&self) -> (usize, usize) { (self.swa_cap.get(), self.full_cap.get()) }
+    fn kv_counts(&self) -> (usize, usize) {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        (n_swa, N_SLOT - n_swa)
+    }
+    /// bytes of the two K/V buffers for these capacities (exactly the layouts `reserve` builds)
+    pub fn kv_bytes_for(&self, swa_cap: usize, full_cap: usize) -> (usize, usize) {
+        let (n_swa, n_full) = self.kv_counts();
+        (n_swa * 2 * NKV * swa_cap * HD * self.kvb, n_full * 2 * NKV * full_cap * HD * self.kvb)
+    }
+    pub fn cs_bytes(&self) -> usize { self.cs.length() }
+    unsafe fn raw<'b>(b: &'b Buf) -> &'b [u8] { std::slice::from_raw_parts(b.contents().as_ptr() as *const u8, b.length()) }
+    unsafe fn raw_mut<'b>(b: &'b Buf) -> &'b mut [u8] { std::slice::from_raw_parts_mut(b.contents().as_ptr() as *mut u8, b.length()) }
+
+    /// Write the K/V cache exactly as it is held (the whole buffers, so a restore can reproduce the row layout bit for bit).
+    pub fn save_kv(&self, w: &mut impl Write) -> std::io::Result<()> {
+        assert!(!self.tier_configured(), "the --kv-disk tier cannot be snapshotted");
+        w.write_all(unsafe { Self::raw(&self.kv_swa.borrow()) })?;
+        w.write_all(unsafe { Self::raw(&self.kv_full.borrow()) })
+    }
+    /// Replace the K/V cache with a snapshot: allocate buffers of exactly the saved capacities and fill them raw.
+    /// Nothing may be in flight on the GPU. The caller validates the capacities and the model before calling this.
+    pub fn load_kv(&self, r: &mut impl Read, swa_cap: usize, full_cap: usize) -> std::io::Result<()> {
+        assert!(!self.tier_configured(), "the --kv-disk tier cannot be restored");
+        let (n_swa, n_full) = self.kv_counts();
+        let swa = self.gpu.buffer(n_swa * 2 * NKV * swa_cap * HD * self.kvb);
+        r.read_exact(unsafe { Self::raw_mut(&swa) })?;
+        let full = self.gpu.buffer(n_full * 2 * NKV * full_cap * HD * self.kvb);
+        r.read_exact(unsafe { Self::raw_mut(&full) })?;
+        *self.kv_swa.borrow_mut() = swa;
+        *self.kv_full.borrow_mut() = full;
+        self.swa_cap.set(swa_cap);
+        self.full_cap.set(full_cap);
+        Ok(())
+    }
+    /// the per-slot conv state (the recurrent state the decode path carries between tokens)
+    pub fn save_cs(&self, w: &mut impl Write) -> std::io::Result<()> { w.write_all(unsafe { Self::raw(&self.cs) }) }
+    pub fn load_cs(&self, r: &mut impl Read) -> std::io::Result<()> { r.read_exact(unsafe { Self::raw_mut(&self.cs) }) }
+    /// the token buffer prefix: positions 0..n (the prompt plus the argmax token that starts generation)
+    pub fn save_tokens(&self, n: usize, w: &mut impl Write) -> std::io::Result<()> {
+        let p = self.toks.contents().as_ptr() as *const u8;
+        w.write_all(unsafe { std::slice::from_raw_parts(p, n * 4) })
+    }
+    /// the logits of the last prefilled position (needed for a sampling restore; greedy decoding recomputes them)
+    pub fn save_logits(&self, w: &mut impl Write) -> std::io::Result<()> {
+        let b = self.act.borrow();
+        let p = unsafe { (b.contents().as_ptr() as *const u8).add(self.ar.logits as usize * 4) };
+        w.write_all(unsafe { std::slice::from_raw_parts(p, self.n_vocab * 4) })
+    }
+    pub fn load_logits(&self, r: &mut impl Read) -> std::io::Result<()> {
+        let b = self.act.borrow();
+        let p = unsafe { (b.contents().as_ptr() as *mut u8).add(self.ar.logits as usize * 4) };
+        r.read_exact(unsafe { std::slice::from_raw_parts_mut(p, self.n_vocab * 4) })
     }
 
     /// micro-benchmark a Q4_K matvec variant over the gate_up expert weights of every layer (no cache reuse)
