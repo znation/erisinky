@@ -27,6 +27,7 @@ cargo build --release
 ./target/release/inkling run -p "Explain RoPE in one paragraph" --effort low
 ./target/release/inkling run -f prompt.txt --greedy  # greedy = fully GPU-pipelined, fastest
 ./target/release/inkling bench -f prompt.txt -n 256  # prefill + decode throughput
+./target/release/inkling duo -f a.txt -f2 b.txt -n 16 --greedy --out1 a.out --out2 b.out   # two sequences at once
 ```
 Options: `--effort none|minimal|low|medium|high|xhigh`, `--temp/--top-p/--top-k/--seed`, `--system`, `-c CTX`,
 `--hide-thinking`, `--raw`, `--kv-disk` (half of the exact K/V cache in memory, the rest streamed from SSD: slower
@@ -191,13 +192,15 @@ floor at the measured ~290 GB/s is ~11 ms/token. The engine runs at ~15.9 ms; ll
   after about 20 tokens and stays coherent. This model reacts to cache precision more than the usual 8-bit-cache experience
   suggests: the same check run token by token flips one prediction inside the prompt (KL 2.9), and in simulation
   (`INK_KVQ=kbits,vbits inkling check`, which rounds the fp16 cache in place) even 12 bits per value flip two of 61.
-- Multi-sequence batching would roughly double aggregate decode throughput at ~16 concurrent streams (not implemented:
-  this engine targets single-stream latency).
+- Two sequences can be decoded together (`inkling duo`): one model, one weight read per projection for both rows, with
+  per-sequence K/V, conv state, routing and attention. Aggregate decode throughput rises by less than 2x because attention
+  over each sequence's own K/V does not batch. The exact fp16 cache caps it at 2 x 32k on a 16 GB machine: 2 x 64k needs
+  4.2 GiB of cache on top of the 8.2 GiB of weights and the GPU fails the command buffer with `Insufficient Memory`.
 
 ## Layout
 
 ```
-src/main.rs           CLI (chat / run / bench / check + dev tools: prof, prof_pf, kbench, kmoe, bw, debug)
+src/main.rs           CLI (chat / run / duo / bench / check + dev tools: prof, prof_pf, kbench, kmoe, bw, debug)
 src/session.rs        context management, chunked prefill, pipelined greedy decode, sampling, output rendering
 src/engine.rs         weight binding, GPU memory layout, per-token decode schedule and batched prefill schedule
 src/kernels.metal     decode kernels

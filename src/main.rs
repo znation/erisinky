@@ -8,6 +8,8 @@ mod tokenizer;
 mod unicode_tables;
 
 use engine::Engine;
+use metal::CmdBuf;
+use std::collections::VecDeque;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use sampler::Sampler;
 use session::{Renderer, Session};
@@ -40,11 +42,17 @@ options:
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
-  --raw             do not apply the chat template; print special tokens";
+  --raw             do not apply the chat template; print special tokens
+
+duo (two sequences decoded together, one model, shared weights):
+  -f FILE, -f2 FILE         the two prompts (or -p TEXT / -p2 TEXT)
+  --out1 FILE --out2 FILE   where to write each stream's generated text
+  -n N                      tokens to generate per stream (both streams run together)";
 
 struct Opts {
     model: String, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
+    prompt2: String, out1: String, out2: String,
 }
 
 fn parse() -> (String, Opts) {
@@ -53,12 +61,17 @@ fn parse() -> (String, Opts) {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut o = Opts { model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
-                       temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
+                       temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false,
+                       prompt2: String::new(), out1: String::new(), out2: String::new() };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
             "-m" | "--model" => o.model = v(),
             "-p" | "--prompt" => o.prompt = v(),
+            "-p2" | "--prompt2" => o.prompt2 = v(),
+            "-f2" | "--file2" => o.prompt2 = std::fs::read_to_string(v()).expect("read prompt file"),
+            "--out1" => o.out1 = v(),
+            "--out2" => o.out2 = v(),
             "-f" | "--file" => o.prompt = std::fs::read_to_string(v()).expect("read prompt file"),
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
@@ -308,6 +321,110 @@ fn debug(o: &Opts) {
     stats("l_out", &eng.arena(engine::Arena::vec(eng.last_out.get()), engine::E));
 }
 
+/// two independent sequences decoded together: one model, one weight read per projection for both rows, per-sequence
+/// K/V, conv state and attention. Reports aggregate and per-stream throughput.
+fn duo(o: &Opts) {
+    let eng = Engine::load_seq(&o.model, o.ctx, false, 2);
+    let tk = Tokenizer::load(&eng.g);
+    let text = [if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) },
+                if o.raw { o.prompt2.clone() } else { first_turn(o, &o.prompt2) }];
+    let toks: Vec<Vec<u32>> = text.iter().map(|t| tk.encode(t, true)).collect();
+    let n_gen = o.n;
+    for t in &toks { assert!(t.len() + n_gen + 2 < o.ctx, "prompt does not fit the context"); }
+    eng.reserve(o.ctx, false);
+    eng.ensure_batch(toks[0].len().max(toks[1].len()).min(eng.chunk));
+    let t0 = std::time::Instant::now();
+    for (r, t) in toks.iter().enumerate() {            // prefill the two sequences one after the other (shared batch arena)
+        eng.set_tokens_seq(r, 0, t);
+        let mut p0 = 0;
+        while p0 < t.len() {
+            let n = (t.len() - p0).min(eng.chunk);
+            let cb = eng.gpu.cmd();
+            eng.encode_prefill_seq(&cb, r, p0, n, p0 + n == t.len(), true);
+            cb.commit();
+            cb.waitUntilCompleted();
+            if !matches!(cb.status(), objc2_metal::MTLCommandBufferStatus::Completed) {
+                eprintln!("[duo] prefill seq {r} at {p0}+{n} failed: status {:?} error {:?}", cb.status(), cb.error().map(|e| e.localizedDescription().to_string()));
+            }
+            p0 += n;
+        }
+    }
+    let pf = t0.elapsed();
+    let mut render = [Renderer::new(!o.hide_thinking, o.raw), Renderer::new(!o.hide_thinking, o.raw)];
+    let mut out: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+    let mut hist: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+    // the prefill's last chunk already produced the first generated token of each stream
+    let mut tok = [eng.token_at_seq(0, toks[0].len()), eng.token_at_seq(1, toks[1].len())];
+    let mut n = [0usize; 2];
+    for r in 0..2 {
+        render[r].push(&tk, tok[r], &mut out[r]);
+        hist[r].push(tok[r]);
+        n[r] += 1;
+    }
+    if std::env::var("INK_DUO_DBG").is_ok() {
+        for r in 0..2 {
+            let lg = eng.logits_seq(r);
+            let (mx, am) = lg.iter().enumerate().fold((f32::MIN, 0), |b, (i, &x)| if x > b.0 { (x, i) } else { b });
+            eprintln!("[duo] seq {r} after prefill: first tok {} argmax {am} ({mx:.4}) logits[..4] {:?}", tok[r], &lg[..4]);
+        }
+    }
+    eng.release_batch();      // the prefill arena is not needed while generating
+    let eos = tk.eos;
+    let mut pos = [toks[0].len(), toks[1].len()];     // the position the next step consumes
+    let mut inflight: VecDeque<([usize; 2], CmdBuf)> = VecDeque::new();
+    let mut gpu = Vec::new();
+    let tg = std::time::Instant::now();
+    let mut done = 0usize;
+    let cap = eng.gen_capacity();
+    let step = |p: [usize; 2]| { let cb = eng.gpu.cmd(); eng.encode_step2(&cb, p, true, true); cb.commit(); (p, cb) };
+    let mut stop = [tok[0] == eos || n[0] >= n_gen, tok[1] == eos || n[1] >= n_gen];
+    if !stop[0] || !stop[1] {
+        eng.gen_reserve(pos[0].max(pos[1]));
+        inflight.push_back(step(pos));
+    }
+    while !stop[0] || !stop[1] {
+        if inflight.len() < 2 {
+            let p = [inflight.back().unwrap().0[0] + 1, inflight.back().unwrap().0[1] + 1];
+            if p[0].max(p[1]) >= cap { for (_, cb) in inflight.iter() { cb.waitUntilCompleted(); } eng.gen_reserve(p[0].max(p[1])); }
+            inflight.push_back(step(p));
+        }
+        let (p, cb) = inflight.pop_front().unwrap();
+        cb.waitUntilCompleted();
+        if !matches!(cb.status(), objc2_metal::MTLCommandBufferStatus::Completed) {
+            eprintln!("[duo] step at {:?} failed: status {:?} error {:?}", p, cb.status(), cb.error().map(|e| e.localizedDescription().to_string()));
+        }
+        gpu.push((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3);
+        for r in 0..2 {
+            if stop[r] { continue; }
+            tok[r] = eng.token_at_seq(r, p[r] + 1);
+            pos[r] = p[r] + 1;
+            render[r].push(&tk, tok[r], &mut out[r]);
+            hist[r].push(tok[r]);
+            n[r] += 1;
+            if tok[r] == eos || n[r] >= n_gen { stop[r] = true; }
+        }
+        done += 1;
+    }
+    let gt = tg.elapsed();
+    for r in 0..2 {
+        render[r].end(&mut out[r]);
+        let p = if r == 0 { &o.out1 } else { &o.out2 };
+        if !p.is_empty() { std::fs::write(p, &out[r]).expect("write output"); }
+    }
+    if !o.quiet { for r in 0..2 { println!("=== stream {r} ==="); print!("{}", String::from_utf8_lossy(&out[r])); println!(); } }
+    let gen_tokens = (n[0] + n[1]) as f64;
+    let secs = gt.as_secs_f64();
+    let med = { let mut v = gpu.clone(); v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v.get(v.len() / 2).copied().unwrap_or(0.0) };
+    eprintln!("[duo] prefill {} + {} tok in {:.2} s | generated {} + {} tok in {:.2} s",
+              toks[0].len(), toks[1].len(), pf.as_secs_f64(), n[0], n[1], secs);
+    eprintln!("[duo] aggregate {:.2} tok/s ({:.1} ms per 2-token step, median GPU {:.1} ms) | per stream {:.2} + {:.2} tok/s | K/V {:.0} MiB for both",
+              gen_tokens / secs, secs * 1e3 / done.max(1) as f64, med, n[0] as f64 / secs, n[1] as f64 / secs, eng.mem().0 as f64 / 1048576.0);
+    for r in 0..2 {
+        let ids: Vec<String> = hist[r].iter().map(|t| t.to_string()).collect();
+        eprintln!("[duo] stream {r} tokens: {}", ids.join(" "));
+    }
+}
+
 fn prof(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
@@ -448,6 +565,7 @@ fn main() {
         "kvprobe" => { let eng = Engine::load(&o.model, o.ctx); eng.probe_kv(); }
         "check" => check(&o),
         "debug" => debug(&o),
+        "duo" => duo(&o),
         "prof" => prof(&o),
         "routes" => routes(&o),
         "vcost" => vcost(&o),

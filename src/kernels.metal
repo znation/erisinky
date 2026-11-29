@@ -487,6 +487,68 @@ kernel void k_mv(device const uchar * W [[buffer(0)]], device const uchar * W2 [
         topk_sg(A, PB, args.seg[0].out_off, args.bias_off, args.sel_off, args.wscale, lane);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Two independent sequences' GEMV in one pass over the weights: for every weight row, y_r = <w, x_r> for r = {0, 1}.
+// Each row has its own input vector, output, residual and conv state, so the weight read (the expensive part) is shared
+// while the rows stay independent. Optional epilogue: post short-conv + residual + state update, per row.
+struct Seg2 {
+    uint w_lo, w_hi, row_bytes, wtype;
+    uint nrows, K, tg_start, pad0;
+    uint in0, in1;          // the two input vectors
+    uint out0, out1;        // the two output vectors
+    uint epi, convw_off;    // epi: post short-conv + residual + state update
+    uint cs0, cs1;          // conv state of each row (channel rows are contiguous: cs + row * 3)
+    int  res0, res1;        // residual sources (< 0: none)
+};
+struct Mv2Args { uint nseg, eps, pad0, pad1; Seg2 seg[12]; };
+
+inline void mv2_epi(constant Seg2 & S, uint row, float y0, float y1, device float * A, device float * CS, device const uchar * PB) {
+    if (S.epi == 0) { A[S.out0 + row] = y0; A[S.out1 + row] = y1; return; }
+    device const float * w = (device const float *) (PB + S.convw_off) + row * 4;
+    {
+        device float * h = CS + S.cs0 + row * 3;
+        const float h0 = h[0], h1 = h[1], h2 = h[2];
+        const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y0;
+        h[0] = h1; h[1] = h2; h[2] = y0;
+        A[S.out0 + row] = (S.res0 >= 0 ? A[S.res0 + row] : 0.0f) + (y0 + conv) * 0.4472135954999579f;
+    }
+    {
+        device float * h = CS + S.cs1 + row * 3;
+        const float h0 = h[0], h1 = h[1], h2 = h[2];
+        const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y1;
+        h[0] = h1; h[1] = h2; h[2] = y1;
+        A[S.out1 + row] = (S.res1 >= 0 ? A[S.res1 + row] : 0.0f) + (y1 + conv) * 0.4472135954999579f;
+    }
+}
+
+kernel void k_mv2(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]],
+                  device float * A [[buffer(2)]], device float * CS [[buffer(4)]], constant Mv2Args & args [[buffer(5)]],
+                  uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    uint si = 0;
+    while (si + 1 < args.nseg && tg >= args.seg[si + 1].tg_start) si++;
+    constant Seg2 & S = args.seg[si];
+    const uint row0 = (tg - S.tg_start) * MV_ROWS + sg * MV_NR;
+    if (row0 < S.nrows) {
+        const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
+        device const uchar * wp[MV_NR];
+        for (int rr = 0; rr < MV_NR; rr++) {
+            const ulong off = wbase + (ulong) min(row0 + rr, S.nrows - 1) * S.row_bytes;
+            wp[rr] = (S.wtype == 30) ? PB + off : wptr(W, W2, off);
+        }
+        device const float * x0 = A + S.in0, * x1 = A + S.in1;
+        float s0[MV_NR] = {0, 0}, s1[MV_NR] = {0, 0};
+        if (S.wtype == 12) { dot_q4k<MV_NR>(wp, S.K / 256, x0, lane, s0); dot_q4k<MV_NR>(wp, S.K / 256, x1, lane, s1); }
+        else if (S.wtype == 14) { dot_q6k<MV_NR>(wp, S.K / 256, x0, lane, s0); dot_q6k<MV_NR>(wp, S.K / 256, x1, lane, s1); }
+        else if (S.wtype == 42) { dot_q2_0<MV_NR>(wp, S.K / 64, x0, lane, s0); dot_q2_0<MV_NR>(wp, S.K / 64, x1, lane, s1); }
+        else if (S.wtype == 10) { dot_q2k<MV_NR>(wp, S.K / 16, x0, lane, s0); dot_q2k<MV_NR>(wp, S.K / 16, x1, lane, s1); }
+        else { dot_bf16<MV_NR>(wp, S.K, x0, lane, s0); dot_bf16<MV_NR>(wp, S.K, x1, lane, s1); }
+        for (int rr = 0; rr < MV_NR; rr++) {
+            const float y0 = simd_sum(s0[rr]), y1 = simd_sum(s1[rr]);
+            if (lane == 0 && row0 + rr < S.nrows) mv2_epi(S, row0 + rr, y0, y1, A, CS, PB);
+        }
+    }
+}
+
 // RMSNorm of up to 3 vectors from precomputed partial sums of squares (written by k_ctrl_apply). 1 TG per vector.
 struct NormJob { uint in_off, out_off, w_off, ss_off; };
 struct NormArgs { uint n, nparts; float eps; uint tstride; NormJob job[4]; };
