@@ -2487,7 +2487,7 @@ impl Engine {
         };
         // ---- experts
         self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
-        self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
+        self.go(e, C_DOWN, "k_moe_down", &ma, (E / 8, 1, 1), 64);
         self.last_out.set(out); self.last_mid.set(mid);
 
         out
@@ -2853,7 +2853,7 @@ impl Engine {
                 cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv, pad: [0; 3],
             };
             self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
-            self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
+            self.go(e, C_DOWN, "k_moe_down", &ma, (E / 8, 1, 1), 64);
             return out;
         }
         let tile = 32usize;

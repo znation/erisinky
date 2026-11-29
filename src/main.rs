@@ -511,7 +511,7 @@ fn main() {
             let eng = Engine::load(&o.model, 4096);
 
             println!("k_moe_gu   (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_gu", (engine::FF / 4, 8), 128));
-            println!("k_moe_down (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_down", (engine::E / 4, 1), 64));
+            println!("k_moe_down (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_down", (engine::E / 8, 1), 64));
         }
         "kgemm" => {
             let eng = Engine::load(&o.model, 4096);

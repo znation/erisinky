@@ -962,7 +962,7 @@ kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * 
 // down projection for all TOPK experts at once + weighted sum + post-conv + residual. Q8_0 or Q5_0 rows (K = FF).
 // lane handles (expert, block) items f = lane + 32*s (TOPK*36 = 288 = 9*32); packed (unaligned) loads.
 #define DN_NSG 2
-#define DN_NR  2
+#define DN_NR  4
 
 template <int NR>
 inline void down_rows(device const uchar * eb, uint row0, uint row_bytes, uint type, int b, thread const float4 * xv, float wk, thread float * acc) {
@@ -1008,7 +1008,8 @@ kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar 
                        uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
-    float acc[DN_NR] = {0, 0};
+    float acc[DN_NR];
+    for (int r = 0; r < DN_NR; r++) acc[r] = 0;
     for (int s = 0; s < 9; s++) {
         const int f = lane + 32 * s, k = f / 36, b = f % 36;
         device const float4 * x4 = (device const float4 *) (A + a.act_off + k * FF + b * 32);
