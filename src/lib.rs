@@ -9,6 +9,7 @@ pub mod multistream;
 pub mod offload;
 pub mod persona;
 pub mod sampler;
+pub mod server;
 pub mod session;
 pub mod tokenizer;
 pub mod unicode_tables;
