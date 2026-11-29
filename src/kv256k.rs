@@ -4682,11 +4682,27 @@ impl<'a> Kv256kPool<'a> {
     pub fn step_single_logits(&mut self, sess: &mut Kv256kSession) -> Result<Vec<f32>, String> {
         let use_mv = Self::use_b1_mv();
         assert!(use_mv || self.da.cap == 1, "step_single_logits requires arena cap == 1");
-        let (cb, pinned) = self.encode_decode_step_impl(std::slice::from_mut(sess), 0, 0, 1, 0, false)?;
+        let extra: u32 = std::env::var("KV_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let (cb, pinned) = self.encode_decode_step_impl(std::slice::from_mut(sess), 0, 0, 1, extra, false)?;
         cb.commit();
         cb.waitUntilCompleted();
         self.unpin_pids(&pinned);
 
+        if std::env::var("KV_DBG").is_ok() {
+            let a = self.act.contents().as_ptr() as *const f32;
+            let chunk = |off: u32, n: usize, name: &str| unsafe {
+                let s = std::slice::from_raw_parts(a.add(off as usize), n);
+                let bad = s.iter().filter(|x| !x.is_finite()).count();
+                let mx = s.iter().filter(|x| x.is_finite()).fold(0.0f32, |m, x| m.max(x.abs()));
+                eprintln!("[kv-dbg] {name}: n={n} nonfinite={bad} maxabs={mx:.3} first={:?}", &s[..8.min(n)]);
+            };
+            chunk(self.da.vec(0), E, "cur0");
+            chunk(self.da.fin, E, "fin");
+            chunk(self.da.rlog, NEXP, "rlog");
+            chunk(self.da.sel, 16, "sel");
+            chunk(self.da.b1_fout, E, "b1_fout");
+            chunk(self.da.b1_logits, self.eng.n_vocab, "b1_logits");
+        }
         let nv = self.eng.n_vocab;
         let mut out = vec![0.0f32; nv];
         if use_mv {

@@ -756,6 +756,24 @@ fn run_kv_run(o: &Opts) {
     if let Err(e) = pool.load_session_from_engine(&mut ks, sess.n_past, first) {
         eprintln!("kv-run: load_session_from_engine: {e}"); return;
     }
+    if std::env::var("KV_CHECK").is_ok() {
+        let p = sess.n_past;
+        eng.set_tokens(p, &[first]);
+        eng.gen_reserve(p);
+        eng.ensure_batch(1);
+        let cb = eng.gpu.cmd();
+        eng.encode_prefill(&cb, p, 1, true, true);
+        cb.commit(); cb.waitUntilCompleted();
+        let dense_next = eng.token_at(p + 1);
+        ks.next_tok = first;
+        let b1_logits = pool.step_single_logits(&mut ks);
+        let b1_next = match b1_logits {
+            Ok(v) => { let nan = v.iter().filter(|x| !x.is_finite()).count(); let m = v.iter().enumerate().filter(|(_,x)| x.is_finite()).max_by(|a,b| a.1.partial_cmp(b.1).unwrap()); match m { Some(m) => format!("{} max {:.3} nan {} first {:?}", m.0, m.1, nan, &v[..8]), None => format!("all nonfinite nan {}", nan) } },
+            Err(e) => format!("ERR {e}"),
+        };
+        let dl = eng.logits(); let dm = dl.iter().enumerate().max_by(|a,b| a.1.partial_cmp(b.1).unwrap()).unwrap();
+        eprintln!("[kv-check] first={first} dense_next={dense_next} dense_max={} {:.3} b1_next={b1_next}", dm.0, dm.1);
+    }
     let t0 = std::time::Instant::now();
     let mut tok = first;
     let mut nout = 0usize;
