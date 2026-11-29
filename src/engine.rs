@@ -729,6 +729,10 @@ impl Engine {
     /// keys per split of a decode attention over `nk` keys (the same division with and without the disk tier, so both sum
     /// the same keys in the same order)
     fn split_kps(nk: usize) -> usize { KPS_CHUNK * nk.div_ceil(KPS_CHUNK * Self::split_target()).max(nk.div_ceil(KPS_CHUNK * MAX_SPLIT)) }
+    /// keys per split for a sliding-window layer in the single-token path. The window is only 1024 keys, so a few large
+    /// splits (8 for a full window) beat the generic ~32-key splits: fewer threadgroups redo the query/rel-bias prologue
+    /// and the split combine reads 4x fewer partials. Measured at 64k: 16.0 -> 17.3 tok/s, identical greedy output.
+    fn swa_kps(nk: usize) -> usize { KPS_CHUNK * nk.div_ceil(KPS_CHUNK * 8) }
     /// file pieces (offset, positions) that hold positions [a, b) of a slot, in position order (a sliding-window slot's
     /// file is a ring of one window)
     fn tier_pieces(&self, kind: usize, i: usize, a: usize, b: usize) -> Vec<(u64, usize)> {
@@ -1840,6 +1844,54 @@ impl Engine {
         }
     }
 
+    /// Microbenchmark of the single-token decode attention alone: every slot of one kind (0 full-attention,
+    /// 1 sliding-window, 2 both) over a synthetic K/V cache. Returns (ms per token, K/V bytes read per token).
+    pub fn kattn_bench(&self, kernel: &str, mode: u32, nkeys: usize, reps: usize) -> (f64, usize) {
+        self.reserve(nkeys + 2, false);
+        self.reset();
+        let ar = self.ar;
+        unsafe {
+            let a = self.act.borrow().contents().as_ptr() as *mut f32;
+            let h = self.act.borrow().contents().as_ptr() as *mut u16;
+            for i in 0..NH * HD { *a.add(ar.q as usize + i) = 0.05 * ((i % 17) as f32 - 8.0); *h.add(ar.q1q as usize + i) = 0x2800; }
+            for i in 0..NH * NREL { *a.add(ar.rel as usize + i) = 0.02 * ((i % 5) as f32 - 2.0); *h.add(ar.q1r as usize + i) = 0x2400; }
+            for i in 0..NH { *a.add(ar.sink as usize + i) = 0.0; *a.add(ar.gate as usize + i) = 1.0; }
+        }
+        let slots: Vec<usize> = (0..N_SLOT).filter(|&s| mode == 2 || self.slot_kind[s].0 == (mode == 1)).collect();
+        let run = |reps: usize| -> f64 {
+            let cb = self.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.bind(&e);
+            for _ in 0..reps {
+                for &slot in &slots {
+                    let sk = self.slot_kind[slot];
+                    let cap = if sk.0 { self.swa_cap.get() } else { self.full_cap.get() } as u32;
+                    let (kb, vb, _) = self.kv_slot(slot);
+                    let phys = if slot < N_PHYS { slot } else { LOOP_START + (slot - N_PHYS) % (LOOP_END - LOOP_START) };
+                    let l = &self.layers[phys];
+                    let (pos, first, nk) = if sk.0 { (65535usize, 64512usize, 1024usize) } else { (nkeys - 1, 0, nkeys) };
+                    let kps = if sk.0 { Self::swa_kps(nk) } else { Self::split_kps(nk) };
+                    let nsplit = nk.div_ceil(kps);
+                    self.bind_kv(&e, sk.0);
+                    let qa = QAttnArgs {
+                        pos: pos as u32, nkeys: nk as u32, first_pos: first as u32, ring: sk.0 as u32, cap,
+                        k_base: kb, v_base: vb, qp_off: ar.q1q, rp_off: ar.q1r, sink_off: ar.sink, part_off: ar.part,
+                        relbias_w: l.rel_bias, kps: kps as u32, nsplit: nsplit as u32, sp0: 0, kpos0: 0, ..Default::default()
+                    };
+                    self.go(&e, C_ATTN, kernel, &qa, (nsplit, NKV, 1), 128);
+                    let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g, sink_off: ar.sink };
+                    self.go(&e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
+                }
+            }
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3 / reps as f64
+        };
+        run(1);
+        let ms = run(reps);
+        let bytes: usize = slots.iter().map(|&s| (if self.slot_kind[s].0 { 1024 } else { nkeys }) * NKV * HD * 2 * 2).sum();
+        (ms, bytes)
+    }
+
     /// benchmark the production MoE kernels over every layer with random expert picks (GB/s of expert weights)
     pub fn kbench_moe(&self, which: &str, grid: (usize, usize), tgs: usize) -> f64 {
         let ar = self.ar;
@@ -2284,7 +2336,7 @@ impl Engine {
             self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
             let su = StateArgs { x_off: ar.v, ldx: (NKV * HD) as u32, cs_off: cs_slot + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: 1, hist_off: 0, hist_stride: 0, pad: 0 };
             self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
-            let kps = Self::split_kps(nkeys);
+            let kps = if l.swa { Self::swa_kps(nkeys) } else { Self::split_kps(nkeys) };
             nsplit = nkeys.div_ceil(kps);
             let qa = QAttnArgs {
                 pos: pos as u32, nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32,

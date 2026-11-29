@@ -683,6 +683,18 @@ fn main() {
             }
         }
         "bw" => { let eng = Engine::load(&o.model, 4096); eng.bw_weights(); }
+        "kattn" => {
+            // decode attention alone: the 8 full-attention slots, the 40 sliding-window slots, or all of them per token
+            let eng = Engine::load(&o.model, o.ctx);
+            let kerns = std::env::var("INK_AKERNEL").unwrap_or("k_attn_q1".into());
+            let reps: usize = std::env::var("INK_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+            for kern in kerns.split(',') {
+                for (mode, name) in [(0u32, "full"), (1, "swa "), (2, "all ")] {
+                    let (ms, bytes) = eng.kattn_bench(kern, mode, o.ctx - 64, reps);
+                    println!("{kern:>12} {name} {ms:8.3} ms/token  {:6.1} GB/s", bytes as f64 / ms / 1e6);
+                }
+            }
+        }
         "kbench" => {
             let eng = Engine::load(&o.model, 4096);
             if std::env::var("INK_KB_Q4").is_ok() { for (n, nr, nsg) in [("kb_dev_2_2", 2, 2), ("kb_dev_2_4", 2, 4), ("kb_dev_4_2", 4, 2),
