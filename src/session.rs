@@ -79,7 +79,7 @@ impl<'a> Session<'a> {
         let eos = if std::env::var("INK_IGNORE_EOS").is_ok() { u32::MAX } else { self.tk.eos };
         eng.release_batch();      // the prefill arena is not needed while generating
         let mut tok = if sampler.greedy() { first } else { sampler.sample(eng.logits()) };
-        if std::env::var("INK_PREFILL_DECODE").is_ok() {
+        if std::env::var("INK_PREFILL_DECODE").is_ok() || !self.eng.hgemm {
             let mut n = 1usize;
             let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
             while !stop {

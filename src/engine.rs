@@ -2106,6 +2106,15 @@ impl Engine {
 
     // ======================================================================== batched prefill
     fn gemm(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
+        if t == 1 && (std::env::var("INK_MV_G1").is_ok() || !self.hgemm) && segs.iter().all(|g| g.in2 == 0 && g.wsrc == 0) {
+            let ss: Vec<Seg> = segs.iter().map(|g| Seg {
+                w_lo: g.w_lo, w_hi: g.w_hi, row_bytes: g.row_bytes, wtype: g.wtype,
+                nrows: g.nrows, k: g.k, in_off: g.in_off, in2_off: -1, norm_off: -1, ss_off: -1, ss_n: 0,
+                out_off: g.out_off, res_off: -1, ..Default::default()
+            }).collect();
+            self.mv(e, cls, &ss);
+            return;
+        }
         let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(64); }
@@ -2381,7 +2390,7 @@ impl Engine {
                                  gate_off: sh(b.gate, if qgh { NH * HD / 2 } else { NH * HD }), out_off: sh(b.agh, NH * HD / 2), ghalf: qgh as u32, ..aa };
             self.go(e, C_ATTN, "k_attn_h", &ah, (n.div_ceil(32), NH, 1), 256);
         }
-        else if t == 1 && std::env::var("INK_QATTN").is_ok() {
+        else if t == 1 && (std::env::var("INK_QATTN").is_ok() || !self.hgemm) && std::env::var("INK_NO_QATTN").is_err() {
             let nkeys = if l.swa { (p0 + 1).min(EXT) } else { p0 + 1 };
             let kps = Self::split_kps(nkeys);
             let nsplit = nkeys.div_ceil(kps);
@@ -2443,7 +2452,7 @@ impl Engine {
         else { self.gemm(e, C_ROUTER, &[rs], n); }
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: nn_, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
-        if t == 1 && std::env::var("INK_DECODE_MOE").is_ok() {
+        if t == 1 && (std::env::var("INK_DECODE_MOE").is_ok() || !self.hgemm) {
             let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
             let out = va.alloc(&live);
             let ma = MoeArgs {

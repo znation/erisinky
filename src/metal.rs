@@ -33,7 +33,7 @@ impl Gpu {
             .newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
             .unwrap_or_else(|e| panic!("Metal compile failed:\n{}", e.localizedDescription()));
         let name = dev.name().to_string();
-        let _ = GPU_SPLITS.set(if name.contains("Ultra") { 32 } else if name.contains("Max") { 16 } else { 8 });
+        let _ = GPU_SPLITS.set(if name.contains("Ultra") { 32 } else if name.contains("Max") { 16 } else if name.contains("M1") { 128 } else { 8 });
         let g = Gpu { dev, queue, lib, psos: Default::default() };
         for k in kernels { g.pso(k); }
         g
