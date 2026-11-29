@@ -555,7 +555,7 @@ kernel void k_wo_mv_hcs(device const uchar * W [[buffer(0)]], device const uchar
     device const uchar * wp[MV_NR];
     for (int rr = 0; rr < MV_NR; rr++) wp[rr] = W + wbase + (ulong) min(row0 + (uint) rr, a.nrows - 1u) * a.row_bytes;
     float sumf[MV_NR] = {0.0f, 0.0f};
-    dot_q4k_half<MV_NR>(wp, (int) (a.K / 256u), (device const half *) (A + a.xh_off), lane, sumf);
+    dot_q4k<MV_NR>(wp, (int) (a.K / 256u), (device const float *) (A + a.xh_off), lane, sumf);
     const float y0 = simd_sum(sumf[0]);
     const float y1 = simd_sum(sumf[1]);
     if (lane == 0) {
@@ -1309,7 +1309,7 @@ kernel void k_kvprep_wht_write(device const uchar * PB [[buffer(1)]], device flo
     float q[3];
     for (int h = 0; h < 3; h++) {
         const uint H = g * 3u + (uint) h;
-        const half qh = ((device const half *) (A + a.q_off))[(ulong) idx * (NH * HD) + H * HD + tid];
+        const float qh = ((device const float *) (A + a.q_off))[(ulong) idx * (NH * HD) + H * HD + tid];
         q[h] = float(qh) * qclip[H * HD + tid];
     }
 
@@ -2498,8 +2498,8 @@ kernel void k_attn_sparse_wht_b(device const uchar * PB [[buffer(1)]], device fl
     for (int h = 0; h < 3; h++) os_[sg][h][lane] = o[h];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device half * out = (device half *) (A + a.out_off);
-    device const half * gate = (device const half *) (A + a.gate_off);
+    device float * out = (device float *) (A + a.out_off);
+    device const float * gate = (device const float *) (A + a.gate_off);
     const float sign = rademacher_sign(a.layer_slot, g, tid);
     for (int h = 0; h < 3; h++) {
         const uint H = g * 3u + (uint) h;
@@ -2977,7 +2977,7 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
     float q[3];
     for (int h = 0; h < 3; h++) {
         const uint H = g * 3u + (uint) h;
-        const half qh = ((device const half *) (A + a.q_off))[(ulong) b * (NH * HD) + H * HD + tid];
+        const float qh = ((device const float *) (A + a.q_off))[(ulong) b * (NH * HD) + H * HD + tid];
         q[h] = float(qh) * qclip[H * HD + tid];
     }
 
@@ -3173,8 +3173,8 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device half * out = (device half *) (A + a.out_off);
-    device const half * gate = (device const half *) (A + a.gate_off);
+    device float * out = (device float *) (A + a.out_off);
+    device const float * gate = (device const float *) (A + a.gate_off);
 
     // Fast path when context <= inner ring (n_outer == 0): ZERO WHT transforms!
     if (n_outer == 0u) {
@@ -3186,7 +3186,7 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
             const float L = exp(-M) + wi * l_in_tot[h];
             const float O = wi * o_in[h][tid];
             const ulong oi = (ulong) b * (NH * HD) + H * HD + tid;
-            out[oi] = half((O / L) * sigm(float(gate[oi])));
+            out[oi] = (O / L) * sigm(gate[oi]);
         }
         return;
     }
@@ -3277,7 +3277,7 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
         const float L = exp(-M) + wi * l_in_tot[h] + wo * Lo;
         const float O = wi * o_in[h][tid] + wo * Oo_unrot;
         const ulong oi = (ulong) b * (NH * HD) + H * HD + tid;
-        out[oi] = half((O / L) * sigm(float(gate[oi])));
+        out[oi] = (O / L) * sigm(gate[oi]);
     }
 }
 

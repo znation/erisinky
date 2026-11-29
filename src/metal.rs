@@ -56,10 +56,13 @@ impl Gpu {
     /// Wrap existing page-aligned memory (e.g. an mmapped model file) without copying.
     pub fn buffer_nocopy(&self, ptr: *mut u8, len: usize) -> Buf {
         unsafe {
-            self.dev
+            let b = self.dev
                 .newBufferWithBytesNoCopy_length_options_deallocator(
-                    NonNull::new(ptr as *mut c_void).unwrap(), len, MTLResourceOptions::StorageModeShared, None)
-                .expect("no-copy buffer (needs page-aligned ptr/len)")
+                    NonNull::new(ptr as *mut c_void).unwrap(), len, MTLResourceOptions::StorageModeShared, None);
+            if b.is_none() {
+                eprintln!("[inkling] no-copy buffer failed: len={} maxBufferLength={}", len, self.dev.maxBufferLength());
+            }
+            b.expect("no-copy buffer (needs page-aligned ptr/len)")
         }
     }
 
@@ -72,7 +75,8 @@ pub struct Enc {
 
 impl Enc {
     pub fn new(cb: &CmdBuf) -> Enc {
-        Enc { e: cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent).expect("encoder") }
+        let ty = if std::env::var("INK_SERIAL").is_ok() { MTLDispatchType::Serial } else { MTLDispatchType::Concurrent };
+        Enc { e: cb.computeCommandEncoderWithDispatchType(ty).expect("encoder") }
     }
     #[inline] pub fn pso(&self, p: &Pso) { self.e.setComputePipelineState(p); }
     #[inline] pub fn buf(&self, b: &Buf, off: usize, idx: usize) { unsafe { self.e.setBuffer_offset_atIndex(Some(b), off, idx); } }

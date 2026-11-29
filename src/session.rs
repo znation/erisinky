@@ -78,6 +78,26 @@ impl<'a> Session<'a> {
         let eos = self.tk.eos;
         eng.release_batch();      // the prefill arena is not needed while generating
         let mut tok = if sampler.greedy() { first } else { sampler.sample(eng.logits()) };
+        if std::env::var("INK_PREFILL_DECODE").is_ok() {
+            let mut n = 1usize;
+            let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
+            while !stop {
+                eng.set_tokens(self.n_past, &[tok]);
+                eng.gen_reserve(self.n_past);
+                eng.ensure_batch(1);
+                let cb = eng.gpu.cmd();
+                eng.encode_prefill(&cb, self.n_past, 1, true, true);
+                cb.commit(); cb.waitUntilCompleted();
+                self.n_past += 1;
+                tok = eng.token_at(self.n_past);
+                n += 1;
+                stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
+            }
+            self.pending = Some(tok);
+            self.stats.gen_tokens += n;
+            self.stats.gen_time += t0.elapsed();
+            return n;
+        }
         let mut n = 1usize;
         let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
         if sampler.greedy() {

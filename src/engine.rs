@@ -80,10 +80,10 @@ pub(crate) const C_MIXF: u32 = 6; pub(crate) const C_ROUTER: u32 = 7; pub(crate)
 pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crate) const C_ARGMAX: u32 = 14;
 
 pub const KERNELS: &[&str] = &[
-    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
+    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_q1", "k_attn_combine",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
-    "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
+    "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b8", "k_attn_b1", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_touch",
     "k_moe_route4", "k_moe_dir_gu1", "k_moe_dir_gu2", "k_moe_dir_dn1", "k_moe_dir_dn2",
     "k_wo_post_sg8", "k_wo_post_sg4", "k_moe_comb_post_b",
@@ -146,13 +146,20 @@ struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
 /// the last one a summary of the evicted keys with score bias `lastbias`); keys from position `r0` on are untouched
 pub struct Prune { pub(crate) bag: Buf, pub(crate) rows: usize, pub(crate) r0: usize, pub(crate) lastbias: f32, pub(crate) use_sum: bool }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct CombineArgs { part_off: u32, nsplit: u32, gate_off: u32, out_off: u32 }
+struct CombineArgs { part_off: u32, nsplit: u32, gate_off: u32, out_off: u32, sink_off: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QAttnArgs {
+    pos: u32, nkeys: u32, first_pos: u32, ring: u32, cap: u32, k_base: u32, v_base: u32,
+    qp_off: u32, rp_off: u32, sink_off: u32, part_off: u32, relbias_w: u32,
+    kps: u32, nsplit: u32, sp0: u32, pad: u32,
+    kpos0: i32, pad2: u32, pad3: u32,
+}
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct MoeArgs {
     pub logits_off: u32, pub bias_off: u32, pub sel_off: u32, pub x_off: u32,
     pub norm_off: i32, pub ss_off: i32, pub ss_n: i32, pub eps: f32,
-    pub gu_lo: u32, pub gu_hi: u32, pub gu_expert_bytes: u32, pub gu_row_bytes: u32,
+    pub gu_lo: u32, pub gu_hi: u32, pub gu_expert_bytes: u32, pub gu_row_bytes: u32, pub gu_type: u32,
     pub act_off: u32, pub wscale: f32, pub beta: f32, pub lbeta: f32,
     pub dn_lo: u32, pub dn_hi: u32, pub dn_expert_bytes: u32, pub dn_row_bytes: u32,
     pub dn_type: u32, pub out_off: u32, pub res_off: i32, pub cs_off: u32,
@@ -483,9 +490,9 @@ impl Engine {
                 dn: qw(&g, &n("ffn_down_exps.weight")),
             };
             assert!(layer.swa == (layer.attn_norm >= 0));
-            assert_eq!(layer.gu.ty, T_Q4_K);
-            assert!(layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0, "down type {}", type_name(layer.dn.ty));
-            for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wo, &layer.wrel, &layer.wsink] { assert_eq!(w.ty, T_Q4_K); }
+            assert!(layer.gu.ty == T_Q4_K || layer.gu.ty == T_Q2_K, "gate_up type {}", type_name(layer.gu.ty));
+            assert!(layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0 || layer.dn.ty == T_Q2_0, "down type {}", type_name(layer.dn.ty));
+            for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wo, &layer.wrel, &layer.wsink] { assert!(w.ty == T_Q4_K || w.ty == T_Q6_K, "dense type {}", type_name(w.ty)); }
             assert!(layer.wv.ty == T_Q4_K || layer.wv.ty == T_Q6_K);
             layers.push(layer);
         }
@@ -1752,7 +1759,7 @@ impl Engine {
     }
 
     pub(crate) fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {
-        debug_assert!(w.ty == T_Q4_K || w.ty == T_Q6_K);
+        debug_assert!(w.ty == T_Q4_K || w.ty == T_Q6_K || w.ty == T_Q2_0 || w.ty == T_Q2_K);
         Seg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
               in_off, in2_off: -1, norm_off: -1, ss_off: -1, ss_n: 0, out_off, ..Default::default() }
     }
@@ -2007,7 +2014,7 @@ impl Engine {
         }
         let e = &cx.e;
         if self.sep_comb || self.tier_on() || self.prune.borrow().is_some() {
-            let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g };
+            let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g, sink_off: ar.sink };
             self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
         }
         // ---- output projection + post-conv (+ residual unless this layer starts a new block)
@@ -2062,7 +2069,7 @@ impl Engine {
             logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, x_off,
             norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
             gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
-            act_off: ar.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
+            gu_type: l.gu.ty, act_off: ar.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
             dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
             dn_type: l.dn.ty, out_off: Arena::vec(out), res_off: Arena::vec(mid) as i32, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
             convw_off: l.ffn_post_conv, pad: [0; 3],
@@ -2372,8 +2379,22 @@ impl Engine {
                                  gate_off: sh(b.gate, if qgh { NH * HD / 2 } else { NH * HD }), out_off: sh(b.agh, NH * HD / 2), ghalf: qgh as u32, ..aa };
             self.go(e, C_ATTN, "k_attn_h", &ah, (n.div_ceil(32), NH, 1), 256);
         }
+        else if t == 1 && std::env::var("INK_QATTN").is_ok() {
+            let nkeys = if l.swa { (p0 + 1).min(EXT) } else { p0 + 1 };
+            let kps = Self::split_kps(nkeys);
+            let nsplit = nkeys.div_ceil(kps);
+            let qa = QAttnArgs {
+                pos: p0 as u32, nkeys: nkeys as u32, first_pos: (p0 + 1 - nkeys) as u32, ring: 0,
+                cap, k_base: pk, v_base: pv, qp_off: b.qp, rp_off: b.rp, sink_off: b.sink, part_off: self.ar.part,
+                relbias_w: l.rel_bias, kps: kps as u32, nsplit: nsplit as u32, sp0: 0, kpos0,
+                ..Default::default()
+            };
+            self.go(e, C_ATTN, "k_attn_q1", &qa, (nsplit, NKV, 1), 128);
+            let ca = CombineArgs { part_off: self.ar.part, nsplit: nsplit as u32, gate_off: b.gate, out_off: b.attn_g, sink_off: b.sink };
+            self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
+        }
         else if self.tensor { self.go(e, C_ATTN, "k_attn_bt", &aa, (t.div_ceil(32), NH, 1), 256); }
-        else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
+        else { self.go(e, C_ATTN, "k_attn_b8", &aa, (t.div_ceil(8), NKV, 1), 128); }
         // ---- output projection + post-conv (+ residual)
         if self.hgemm {
             if !hatt { self.tohalf(e, C_WO, b.attn_g, NH * HD, b.agh, NH * HD, NH * HD, t, None); e.barrier(); }
@@ -2420,6 +2441,22 @@ impl Engine {
         else { self.gemm(e, C_ROUTER, &[rs], n); }
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: nn_, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
+        if t == 1 && std::env::var("INK_DECODE_MOE").is_ok() {
+            let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
+            let out = va.alloc(&live);
+            let ma = MoeArgs {
+                logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, x_off: sh(x, E),
+                norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
+                gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes, gu_type: l.gu.ty,
+                act_off: b.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
+                dn_type: l.dn.ty, out_off: sh(vo(out), E), res_off: sh(vo(mid), E) as i32,
+                cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv, pad: [0; 3],
+            };
+            self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
+            self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
+            return out;
+        }
         let tile = 32usize;
         if self.hgemm {
             let ra = Route3Args { sel_off: b.sel, t: nn_, perm_off: b.perm, inv_off: b.inv, aw_off: b.aw, ind_off: b.ind, gu_y: (FF / 32) as u32,

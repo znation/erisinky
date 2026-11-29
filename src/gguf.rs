@@ -8,6 +8,8 @@ pub const T_F32: u32 = 0;
 pub const T_Q5_0: u32 = 6;
 pub const T_Q8_0: u32 = 8;
 pub const T_Q4_K: u32 = 12;
+pub const T_Q2_0: u32 = 42;
+pub const T_Q2_K: u32 = 10;
 pub const T_Q6_K: u32 = 14;
 pub const T_BF16: u32 = 30;
 
@@ -19,9 +21,11 @@ pub fn type_block(t: u32) -> (usize, usize) {
         2 => (18, 32),
         6 => (22, 32),
         8 => (34, 32),
+        10 => (84, 256),
         12 => (144, 256),
         13 => (176, 256),
         14 => (210, 256),
+        42 => (18, 64),
         _ => panic!("unsupported ggml type {t}"),
     }
 }
@@ -29,7 +33,7 @@ pub fn type_block(t: u32) -> (usize, usize) {
 pub fn type_name(t: u32) -> &'static str {
     match t {
         0 => "F32", 1 => "F16", 30 => "BF16", 2 => "Q4_0", 6 => "Q5_0", 8 => "Q8_0",
-        12 => "Q4_K", 13 => "Q5_K", 14 => "Q6_K", _ => "?",
+        10 => "Q2_K", 12 => "Q4_K", 13 => "Q5_K", 14 => "Q6_K", 42 => "Q2_0", _ => "?",
     }
 }
 
@@ -161,6 +165,16 @@ impl Gguf {
             tensors.insert(t.name.clone(), t);
         }
         Ok(Gguf { file, map, map_len, file_len, kv, tensors })
+    }
+
+    /// map a page-aligned region of the same file again (a second Metal no-copy buffer)
+    pub fn map_at(&self, off: usize, len: usize) -> *mut u8 {
+        assert!(off % 16384 == 0, "map_at offset must be page aligned");
+        let map = unsafe {
+            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, self.file.as_raw_fd(), off as libc::off_t)
+        };
+        if map == libc::MAP_FAILED { panic!("second mmap failed: {}", std::io::Error::last_os_error()); }
+        map as *mut u8
     }
 
     pub fn u(&self, k: &str) -> u64 {

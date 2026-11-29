@@ -716,6 +716,7 @@ fn main() {
             let eff: f32 = effort_str(&o.effort).parse().unwrap_or(0.0);
             kv256k::run_needle_1m_10m(&eng, &tk, o.topk_pages, eff, &o.subtest);
         }
+        "kv-run" => run_kv_run(&o),
         "kv-share-probe" => {
             let eng = Engine::load(&o.model, o.ctx);
             let tk = Tokenizer::load(&eng.g);
@@ -724,6 +725,52 @@ fn main() {
         }
         _ => println!("{USAGE}"),
     }
+}
+
+
+fn run_kv_run(o: &Opts) {
+    use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
+    let eng = Engine::load(&o.model, o.ctx);
+    let tk = Tokenizer::load(&eng.g);
+    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+    let toks = tk.encode(&text, true);
+    let mut sess = Session::new(&eng, &tk);
+    let first = sess.prefill(&toks);
+    let n = if o.n_set { o.n } else { 64 };
+    let n_pages = o.ctx.div_ceil(64) + 8;
+    let cfg = Kv256kConfig {
+        max_active_batch: 1, max_ctx: o.ctx, page_toks: std::env::var("KV_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(64), kv_bits: std::env::var("KV_BITS").ok().and_then(|v| v.parse().ok()).unwrap_or(4), top_k_pages: o.topk_pages.max(1),
+        use_centroids: std::env::var("KV_CENT").is_ok(), use_wht2_sketch: std::env::var("KV_NO_WHT2").is_err(),
+        use_tiered_swa: std::env::var("KV_NO_TSWA").is_err(), swa_inner_fp16: std::env::var("KV_SWA8").is_err(),
+        use_dc_mean: std::env::var("KV_DC").is_ok(),
+        duo: DuoHeadConfig::all_retrieval(), max_mem_bytes: 8 << 30,
+        sum_pool_pages: n_pages, hot_full_pages: n_pages, chunk_cap: 0,
+    };
+    let dc_on = cfg.use_dc_mean;
+    let mut pool = match Kv256kPool::try_new(&eng, cfg) {
+        Ok(p) => p,
+        Err(e) => { eprintln!("kv-run: pool: {e}"); return; }
+    };
+    if dc_on { pool.calibrate_dc_mean_from_engine(sess.n_past); }
+    let mut ks = Kv256kSession::new(0);
+    if let Err(e) = pool.load_session_from_engine(&mut ks, sess.n_past, first) {
+        eprintln!("kv-run: load_session_from_engine: {e}"); return;
+    }
+    let t0 = std::time::Instant::now();
+    let mut tok = first;
+    let mut nout = 0usize;
+    let mut out = std::io::stdout();
+    let mut r = Renderer::new(true, true);
+    r.push(&tk, tok, &mut out);
+    for _ in 0..n {
+        match pool.step_one(&mut ks, tok, true) {
+            Ok(t) => { tok = t; nout += 1; r.push(&tk, tok, &mut out); if tok == tk.eos { break; } }
+            Err(e) => { eprintln!("kv-run: step: {e}"); break; }
+        }
+    }
+    r.end(&mut out);
+    let dt = t0.elapsed().as_secs_f64();
+    println!("kv-run: prompt {} tok, decoded {} tok @ {:.2} tok/s", toks.len(), nout, nout as f64 / dt);
 }
 
 fn run_batch(o: &Opts) {

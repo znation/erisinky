@@ -2329,7 +2329,7 @@ impl<'a> Kv256kPool<'a> {
     }
 
     pub fn try_new(eng: &'a Engine, mut cfg: Kv256kConfig) -> Result<Self, String> {
-        assert!(eng.hgemm, "Kv256kPool requires M5 fp16 tensor path");
+        // M1 port: B=1 streaming decode uses scalar matvec/HCS kernels; prefill is done by the dense engine.
         assert!(cfg.page_toks == 64 || cfg.page_toks == 128, "page_toks must be 64 or 128");
         assert!(matches!(cfg.kv_bits, 4 | 3 | 33 | 2), "kv_bits must be 4, 3 (K3V2), 33 (KV3), or 2");
         cfg.max_active_batch = cfg.max_active_batch.max(1);
@@ -4434,10 +4434,8 @@ impl<'a> Kv256kPool<'a> {
             }
 
             // 2. QKV projections via streaming k_mv (wq & wgate write half directly via epi = 2)
-            let mut sq = Engine::seg(&l.wq, xin[0], da.q);
-            sq.epi = 2;
-            let mut sg = Engine::seg(&l.wgate, xin[0], da.gate);
-            sg.epi = 2;
+            let sq = Engine::seg(&l.wq, xin[0], da.q);
+            let sg = Engine::seg(&l.wgate, xin[0], da.gate);
             let mut segs = vec![
                 sq,
                 sg,
@@ -4611,7 +4609,7 @@ impl<'a> Kv256kPool<'a> {
             let ma = MoeArgs {
                 logits_off: da.rlog, bias_off: l.exp_bias, sel_off: da.sel, x_off,
                 norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eng.eps,
-                gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
+                gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes, gu_type: l.gu.ty,
                 act_off: da.b1_act, wscale: self.eng.wscale, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
                 ..Default::default()
             };
@@ -4746,10 +4744,11 @@ impl<'a> Kv256kPool<'a> {
     /// skipping the 200K-vocab LM head & argmax when ingesting non-final prompt tokens!
     pub fn step_one(&mut self, sess: &mut Kv256kSession, tok_in: u32, compute_argmax: bool) -> Result<u32, String> {
         sess.next_tok = tok_in;
+        let extra: u32 = std::env::var("KV_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let skip = if compute_argmax {
-            0
+            extra
         } else {
-            (1 << C_OMIX) | (1 << C_LMHEAD) | (1 << C_ARGMAX)
+            extra | (1 << C_OMIX) | (1 << C_LMHEAD) | (1 << C_ARGMAX)
         };
         let (cb, pinned) = self.encode_decode_step_impl(
             std::slice::from_mut(sess),
