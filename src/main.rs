@@ -26,6 +26,7 @@ commands:
   persona-check     verify Option B Dual-Persona prefill/decode parity and sample speed
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
   bench             greedy prefill + decode benchmark
+  spec              DSpark speculative decoding (draft/verify, greedy; --draft PATH, --check vs baseline)
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
@@ -71,6 +72,7 @@ struct Opts {
     adapter: String, adapter_set: bool, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     host: String, aliases: Vec<String>, lanes: usize, cache_mib: usize, default_effort: String, ctx_set: bool,
+    draft: String,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
 }
@@ -86,6 +88,7 @@ fn parse() -> (String, Opts) {
                        adapter: DEFAULT_ADAPTER.into(), adapter_set: false, port: 8765, ticks: 96, max_kv: 4096, silence_penalty: 0.0,
                        interrupt: String::new(), interrupt_at: 14, peer_kv: String::new(), temp_set: false,
                        host: "127.0.0.1".into(), aliases: Vec::new(), lanes: 1, cache_mib: 8192, default_effort: "high".into(), ctx_set: false,
+                       draft: "draft/dspark-Inkling-2-Mini-Q8_0.gguf".into(),
                        eris: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/eris/pass3_think/adapter_final.ilora".into(),
                        ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
@@ -120,6 +123,7 @@ fn parse() -> (String, Opts) {
             "--max-mem" => o.max_mem = Some(v().parse().expect("max-mem GiB")),
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => { o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64; o.ctx_set = true; }
+            "--draft" => o.draft = v(),
             "--host" => o.host = v(),
             "--alias" => o.aliases.push(v()),
             "--lanes" => o.lanes = v().parse().expect("lanes"),
@@ -248,13 +252,53 @@ fn bench(o: &Opts) {
     }
 }
 
+fn spec(o: &Opts) {
+    use inkling::draft::{Draft, Spec};
+    let eng = Engine::load(&o.model, o.ctx);
+    if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); }
+    let tk = Tokenizer::load(&eng.g);
+    let n = if o.n_set { o.n } else { 64 };
+    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+    let toks = tk.encode(&text, true);
+    let draft = Draft::load(&eng, &o.draft, o.ctx);
+    let mut sp = Spec::new(&eng, draft);
+    eng.prepare(toks.len(), toks.len());
+    let t0 = std::time::Instant::now();
+    sp.prefill_prompt(&toks);
+    let t_prompt = t0.elapsed();
+    let out = sp.generate(n);
+    println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | spec decode {:4} tok: {:8.1} ms  {:6.2} tok/s",
+             toks.len(), t_prompt.as_secs_f64() * 1e3, toks.len() as f64 / t_prompt.as_secs_f64(),
+             sp.gen, sp.gen_time.as_secs_f64() * 1e3, sp.gen as f64 / sp.gen_time.as_secs_f64());
+    println!("draft: {}/{} accepted ({:.0}%), mean accepted per round {:.2}, {} rounds | draft {:.1} ms/round, verify {:.1} ms/round",
+             sp.n_acc, sp.n_draft, 100.0 * sp.n_acc as f64 / sp.n_draft as f64,
+             sp.n_acc as f64 / sp.n_rounds as f64, sp.n_rounds,
+             sp.draft_time.as_secs_f64() * 1e3 / sp.n_rounds as f64, sp.verify_time.as_secs_f64() * 1e3 / sp.n_rounds as f64);
+    let text_out: Vec<u8> = out.iter().flat_map(|&t| tk.decode_bytes(t)).collect();
+    println!("---");
+    println!("{}", String::from_utf8_lossy(&text_out));
+    if std::env::var("INK_CHECK").is_ok() || o.reference == "spec" {
+        // correctness: the same greedy run without the drafter must emit the same tokens
+        let mut sampler = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
+        let mut sess = Session::new(&eng, &tk);
+        let first = sess.prefill(&toks);
+        let mut refs = Vec::new();
+        sess.generate(first, n, &mut sampler, |t| { refs.push(t); true });
+        let agree = out.iter().zip(&refs).filter(|(a, b)| a == b).count();
+        let total = out.len().min(refs.len());
+        println!("greedy check: {agree}/{total} tokens identical ({} spec vs {} baseline)", out.len(), refs.len());
+        for (i, (a, b)) in out.iter().zip(&refs).enumerate() {
+            if a != b { println!("  first mismatch at #{i}: spec {a} vs baseline {b}"); break; }
+        }
+    }
+}
+
 /// the K/V cache as it is held right now (with --kv-disk: the part in memory and the part that is only in the file)
 fn kv_note(eng: &Engine, n: usize) -> String {
     let mib = |b: usize| b as f64 / 1048576.0;
     if eng.tier_on() { format!("K/V cache {:.0} MiB in memory + {:.0} MiB on disk (all in memory: {:.0} MiB)", mib(eng.mem().0), mib(eng.kv_disk_bytes(n)), mib(eng.kv_exact_bytes(n))) }
     else { format!("K/V cache {:.0} MiB", mib(eng.mem().0)) }
 }
-
 fn check(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
@@ -705,6 +749,7 @@ fn main() {
         "persona-serve" => persona::run_persona_serve(&o.model, &o.eris, &o.ziz, &o.webui, &o.contexts, o.port, o.ctx),
         "persona-check" => persona::run_persona_check(&o.model, &o.eris, &o.ziz, o.ctx),
         "bench" => bench(&o),
+        "spec" => spec(&o),
         "batch" => run_batch(&o),
         "bench-batch" => bench_batch(&o),
         "check-batch" => check_batch(&o),

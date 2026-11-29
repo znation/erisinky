@@ -110,6 +110,10 @@ pub const KERNELS: &[&str] = &[
     "k_swa_compress_outer", "k_swa_load_from_engine", "k_attn_swa_tiered_b",
     "k_swa_prep_chunk", "k_attn_swa_tiered_chunk", "k_swa_commit_chunk",
     "k_attn_master_diff_b", "k_kv_diff_extract", "k_kvcomm_apply_offset",
+    // DSpark block drafter (src/draft.metal)
+    "k_dspark_copy", "k_dspark_add", "k_dspark_rms", "k_dspark_rope", "k_dspark_attn", "k_dspark_mix",
+    "k_dspark_kvstore", "k_dspark_blockkv", "k_dspark_mask", "k_dspark_silu", "k_dspark_gather",
+    "k_dspark_joint", "k_dspark_rnn", "k_dspark_addcap", "k_dspark_ring",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -165,7 +169,7 @@ pub(crate) struct MoeArgs {
 
 // ---- prefill arg structs (mirror prefill.metal)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct GSeg { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, tile_start: u32, in_off: u32, out_off: u32, ldo: u32, wsrc: u32, in2: u32 }
+pub(crate) struct GSeg { pub w_lo: u32, pub w_hi: u32, pub row_bytes: u32, pub wtype: u32, pub nrows: u32, pub k: u32, pub tile_start: u32, pub in_off: u32, pub out_off: u32, pub ldo: u32, pub wsrc: u32, pub in2: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct ToHalfArgs { pub src_off: u32, pub dst_off: u32, pub k: u32, pub rows: u32, pub perm_off: u32, pub gather: u32, pub src_stride: u32, pub dst_stride: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -186,7 +190,7 @@ pub(crate) struct CtrlGfArgs { pub t: u32, pub njobs: u32, pub pad: [u32; 2], pu
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct CtrlBArgs { pub n: u32, pub pad: [u32; 3], pub job: [CtrlBJob; 4] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct GemmArgs { nseg: u32, t: u32, pad: [u32; 2], seg: [GSeg; 10] }
+pub(crate) struct GemmArgs { pub nseg: u32, pub t: u32, pub pad: [u32; 2], pub seg: [GSeg; 10] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct MoeGemmArgs {
     w_lo: u32, w_hi: u32, expert_bytes: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, x_off: u32,
@@ -269,6 +273,9 @@ impl BArena {
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct ArgmaxArgs { pub logits_off: u32, pub n: u32, pub part_off: u32, pub nparts: u32, pub out_index: u32, pub pad: [u32; 3] }
+/// DSpark tap/feature copy (src/draft.metal)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct DsparkCopyArgs { pub src_off: u32, pub dst_off: u32, pub n: u32, pub T: u32, pub sstride: u32, pub dstride: u32 }
 
 // ----------------------------------------------------------------------------- weights
 #[derive(Clone, Copy, Default, Debug)]
@@ -431,6 +438,12 @@ pub struct Engine {
     astride: u32,
     /// the lane whose arena holds the logits `logits()` returns (a prefill computes in lane 0's arena)
     logits_lane: std::cell::Cell<usize>,
+    /// DSpark tap capture: buffer [4 slots][taps_rows][E] f32. While set, decode steps and prefills copy the
+    /// target's hidden states at layer-visits 5/23/41 and the normalised final row into it (see draft.rs).
+    pub taps: std::cell::RefCell<Option<Buf>>,
+    pub taps_rows: std::cell::Cell<usize>,
+    /// DSpark verify logits: [t rows][n_vocab_pad] f32 written by `encode_prefill_verify`
+    pub vlog: std::cell::RefCell<Option<Buf>>,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
 }
 
@@ -532,7 +545,7 @@ impl Engine {
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
-        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
+        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"), include_str!("draft.metal"));
         let kvb = if kv8 { 1 } else { 2 };
         let gpu = Gpu::new(&src, KERNELS);
         let w = gpu.buffer_nocopy(g.map, g.map_len);
@@ -598,6 +611,8 @@ impl Engine {
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx, n_vocab,
+            taps: std::cell::RefCell::new(None), taps_rows: std::cell::Cell::new(1),
+            vlog: std::cell::RefCell::new(None),
             nlanes, lane: Cell::new(0), lanes_kv: RefCell::new(lanes_kv), astride, logits_lane: Cell::new(0),
         };
         let mut eng = eng;
@@ -1943,6 +1958,20 @@ impl Engine {
         self.go(e, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
     }
 
+    /// DSpark tap capture: copy E floats from arena offset `src` (row 0 of `t` rows, stride `stride`) into the
+    /// taps buffer slot `slot`. No-op while `taps` is unset.
+    #[inline]
+    fn tap(&self, e: &Enc, src: u32, slot: usize, t: usize, stride: u32) {
+        let Some(taps) = self.taps.borrow().clone() else { return };
+        let tr = self.taps_rows.get();
+        let c = DsparkCopyArgs { src_off: src, dst_off: (slot * tr * E) as u32, n: E as u32, T: t as u32, sstride: stride, dstride: E as u32 };
+        e.buf(&taps, 0, 8);
+        e.pso(&self.gpu.pso("k_dspark_copy"));
+        e.bytes(&c, 5);
+        e.dispatch((t, 1, 1), 128);
+        e.barrier();
+    }
+
     /// Encode one full decode step for token at `pos` (input token read from toks[pos]).
     /// If `logits` is set, also computes lm_head and writes argmax to toks[pos+1].
     pub fn encode_step(&self, cb: &CmdBuf, pos: usize, logits: bool, argmax: bool) {
@@ -1997,7 +2026,11 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in 0..LOOP_START {
+            // DSpark taps: the residual entering the layer-execution (visit) 5 / 23 / 41
+            if ip == LOOP_START - 1 { self.tap(&cx.e, Arena::vec(cur), 0, 1, E as u32); }
+            cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+        }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
@@ -2006,6 +2039,8 @@ impl Engine {
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
+                if pass == 0 && ip == LOOP_END - 1 { self.tap(&cx.e, Arena::vec(cur), 1, 1, E as u32); }
+                if pass == 2 && ip == LOOP_START + 5 { self.tap(&cx.e, Arena::vec(cur), 2, 1, E as u32); }
                 cur = self.layer(cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
@@ -2017,6 +2052,8 @@ impl Engine {
             let mut st = blocks.clone(); st.push(cur);
             let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
             self.mix(e, C_OMIX, &[j]);
+            // DSpark tap: the normalised final hidden row (visit 48)
+            self.tap(e, ar.fout, 3, 1, E as u32);
             self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
         }
         if logits && argmax {
@@ -2313,13 +2350,25 @@ impl Engine {
         HSeg { w_lo: off, w_hi: 0, row_bytes: k * 2, wtype: T_BF16, nrows: rows, k, xh_off: xh, out_off: out, ldo: rows, wsrc: 1, ..Default::default() }
     }
 
-    fn gseg(w: &QW, in_off: u32, out_off: u32) -> GSeg {
+    pub(crate) fn gseg(w: &QW, in_off: u32, out_off: u32) -> GSeg {
         GSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
                in_off, out_off, ldo: w.rows, ..Default::default() }
     }
 
     /// Encode prefill of `t` tokens (toks[p0..p0+t]) as one batch. Optionally computes logits/argmax for the last token.
     pub fn encode_prefill(&self, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool) {
+        self.encode_prefill_cx(cb, p0, t, logits, argmax, false);
+    }
+
+    /// DSpark verify forward: prefill `t` tokens and additionally compute the final depth-mix, lm_head and argmax
+    /// for EVERY row. The t logits rows are written to `vlog` (row i at i*n_vocab_pad) and the argmax of row i to
+    /// toks[p0+i+1]. Also captures the DSpark taps for all rows (needs `taps` set). Requires `vlog` to be set.
+    pub fn encode_prefill_verify(&self, cb: &CmdBuf, p0: usize, t: usize) {
+        assert!(self.vlog.borrow().is_some(), "encode_prefill_verify: vlog buffer not set");
+        self.encode_prefill_cx(cb, p0, t, false, false, true);
+    }
+
+    fn encode_prefill_cx(&self, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool, verify: bool) {
         assert!(t >= 1 && t <= self.chunk && p0 + t <= self.kv_capacity(), "K/V capacity: call reserve() first");
         assert!(t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
         let e = Enc::new(cb);
@@ -2327,6 +2376,7 @@ impl Engine {
         self.bind_at(&e, 0);
         if logits { self.logits_lane.set(0); }
         let b = self.ba.get();
+        let es = E as u32;
         let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
                              norm_off: self.tok_norm, out0: b.vec(0), out1: b.vec(0), tok_index: p0 as u32, eps: self.eps };
         self.go(&e, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
@@ -2334,11 +2384,15 @@ impl Engine {
         // rows of the two branch outputs). It is a full-attention layer, so K/V still cover every token, but queries, attention,
         // output projection and FFN only run from row t-8: the conv/residual chain makes rows >= t-2 of the result exact.
         let mut trim = [0usize; N_PHYS];
-        if self.hgemm && self.tail.get() && t > 16 { trim[N_PHYS - 1] = t - 8; }
+        if self.hgemm && self.tail.get() && t > 16 && !verify { trim[N_PHYS - 1] = t - 8; }
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
+        for ip in 0..LOOP_START {
+            // DSpark taps: the residual entering the layer-execution (visit) 5 / 23 / 41, for every token
+            if ip == LOOP_START - 1 { self.tap(&e, b.vec(cur), 0, t, es); }
+            cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]);
+        }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
@@ -2346,11 +2400,44 @@ impl Engine {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END { cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0); }
+            for ip in LOOP_START..LOOP_END {
+                if pass == 0 && ip == LOOP_END - 1 { self.tap(&e, b.vec(cur), 1, t, es); }
+                if pass == 2 && ip == LOOP_START + 5 { self.tap(&e, b.vec(cur), 2, t, es); }
+                cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0);
+            }
             bank = (blocks[prelude_blocks.len() + 1], cur);
         }
         for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
-        if logits {
+        if verify {
+            // final depth-mix for EVERY row -> b.wo_y (the batch arena's spare [t][E] region)
+            let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
+            st.push(b.vec(cur));
+            let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[b.wo_y], &[self.output_norm as i32], es);
+            self.mix_t(&e, C_OMIX, &[j], t);
+            // tap48 (normalised final row) for all rows
+            self.tap(&e, b.wo_y, 3, t, es);
+            // hidden rows -> vlog's hidden region (after the t logits rows, so the lm_head never races its own input),
+            // then the lm_head + per-row argmax against the vlog buffer
+            let vlog = self.vlog.borrow().clone().unwrap();
+            let vp = self.output.rows;
+            let hbase = (t as u32) * vp;
+            let c = DsparkCopyArgs { src_off: b.wo_y, dst_off: hbase, n: es, T: t as u32, sstride: es, dstride: es };
+            e.buf(&vlog, 0, 8);
+            e.pso(&self.gpu.pso("k_dspark_copy"));
+            e.bytes(&c, 5);
+            e.dispatch((t, 1, 1), 128);
+            e.barrier();
+            e.buf(&vlog, 0, 2);
+            let mut segs = Vec::with_capacity(t);
+            for i in 0..t { segs.push(Self::seg(&self.output, hbase + (i as u32 * E as u32), i as u32 * vp)); }
+            self.mv(&e, C_LMHEAD, &segs);
+            let nparts = 128u32;
+            for i in 0..t {
+                let am = ArgmaxArgs { logits_off: i as u32 * vp, n: self.n_vocab as u32, part_off: self.ar.amax, nparts, out_index: (p0 + i + 1) as u32, pad: [0; 3] };
+                self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+                self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+            }
+        } else if logits {
             let ar = self.ar;
             let last = ((t - 1) * E) as u32;
             let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();

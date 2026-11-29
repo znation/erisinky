@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod draft;
 pub mod engine;
 pub mod gguf;
 pub mod kv256k;
