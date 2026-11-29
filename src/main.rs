@@ -1,4 +1,5 @@
 mod engine;
+mod pipe;
 mod gguf;
 mod metal;
 mod sampler;
@@ -104,6 +105,7 @@ fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x }
 
 fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); }
     let tk = Tokenizer::load(&eng.g);
     if std::env::var("INK_KV_PREALLOC").is_ok() { eng.reserve(o.ctx, false); }     // dev: no cache growth (to compare against)
     let mut sess = Session::new(&eng, &tk);
@@ -233,6 +235,18 @@ fn check(o: &Opts) {
             let (kb, vb) = v.split_once(',').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).unwrap();
             if pf > 0 && pos + 1 == pf { eng.kv_quant_sim(0, pf, kb, vb); } else { eng.kv_quant_sim(pos, pos + 1, kb, vb); }
         }
+        if std::env::var("INK_DBG_LOGITS").is_ok() {
+            let h = eng.arena(eng.ar.fout, 8);
+            let i0 = eng.arena(eng.ar.inp[0], 8);
+            let i1 = eng.arena(eng.ar.inp[1], 8);
+            let fin = eng.arena(eng.ar.fin, 8);
+            eprintln!("dbg pos {pos}: inp0 {:?} inp1 {:?} fin {:?} fout {:?}", i0, i1, fin, h);
+        }
+        if std::env::var("INK_DBG_LOGITS").is_ok() {
+            let lgs = eng.logits();
+            let (mn, mx) = lgs.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |a, &x| (a.0.min(x), a.1.max(x)));
+            eprintln!("dbg pos {pos}: min {mn:.4} max {mx:.4} first {:?}", &lgs[..6]);
+        }
         let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
         for x in eng.logits() { bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
         if pos < first_ref { continue; }
@@ -302,11 +316,19 @@ fn prof(o: &Opts) {
     let toks: Vec<u32> = (0..o.ctx.min(4096)).map(|i| if vary { ((i as u64 * 2654435761u64) % 150000) as u32 + 1000 } else { 1000 }).collect();
     eng.set_tokens(0, &toks);
     let pos = o.n.min(o.ctx - 64);   // profile at this context position
+    let b1 = std::env::var("INK_PROF_B").is_ok();
     let time = |skip: u32, reps: usize| -> f64 {
         eng.skip.set(skip);
         let mut ts = Vec::new();
-        let cbs: Vec<_> = (0..reps).map(|r| { let cb = eng.gpu.cmd(); eng.encode_step(&cb, if vary { pos + r } else { pos }, true, false); cb.commit(); cb }).collect();
-        for cb in &cbs { cb.waitUntilCompleted(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
+        for r in 0..reps {
+            let cb = eng.gpu.cmd();
+            let p = if vary { pos + r } else { pos };
+            if b1 { eng.set_tokens(p, &[1000]); eng.encode_prefill(&cb, p, 1, true, true); }
+            else { eng.encode_step(&cb, p, true, false); }
+            let t0 = std::time::Instant::now();
+            cb.commit(); cb.waitUntilCompleted();
+            ts.push(t0.elapsed().as_secs_f64());
+        }
         ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
         ts[reps / 2] * 1e3
     };
@@ -416,6 +438,14 @@ fn vcost(o: &Opts) {
 fn main() {
     let (cmd, o) = parse();
     match cmd.as_str() {
+        "pipe" => pipe::run(&o.model, o.ctx),
+        "probe" => { let eng = Engine::load(&o.model, o.ctx); eng.probe_demo(); }
+        "dotprobe" => { let eng = Engine::load(&o.model, o.ctx); eng.probe_dot(); }
+        "embedprobe" => { let eng = Engine::load(&o.model, o.ctx); eng.probe_embed(371); }
+        "moeprobe" => { let eng = Engine::load(&o.model, o.ctx); eng.probe_moe(); }
+        "downprobe" => { let eng = Engine::load(&o.model, o.ctx); eng.probe_down(); }
+        "mvprobe" => { let eng = Engine::load(&o.model, o.ctx); eng.probe_mv(); }
+        "kvprobe" => { let eng = Engine::load(&o.model, o.ctx); eng.probe_kv(); }
         "check" => check(&o),
         "debug" => debug(&o),
         "prof" => prof(&o),

@@ -10,7 +10,7 @@ int main(int argc, char ** argv) {
     std::string prompt = argv[2]; int n_gen = atoi(argv[3]); std::string out = argv[4];
     bool batch_mode = argc > 5 && atoi(argv[5]);
     llama_backend_init();
-    auto mp = llama_model_default_params(); mp.n_gpu_layers = 99;
+    auto mp = llama_model_default_params(); mp.n_gpu_layers = getenv("REF_GPU") ? atoi(getenv("REF_GPU")) : 0;
     llama_model * model = llama_model_load_from_file(argv[1], mp);
     const llama_vocab * vocab = llama_model_get_vocab(model);
     int n = -llama_tokenize(vocab, prompt.c_str(), prompt.size(), NULL, 0, true, true);

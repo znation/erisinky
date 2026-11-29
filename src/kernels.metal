@@ -60,6 +60,7 @@ struct block_q4_K { half d; half dmin; uchar scales[12]; uchar qs[128]; };
 struct block_q6_K { uchar ql[128]; uchar qh[64]; char scales[16]; half d; };
 struct block_q8_0 { half d; char qs[32]; };
 struct block_q5_0 { half d; uchar qh[4]; uchar qs[16]; };
+// Q2_0: 64 weights, half d + 16 packed 2-bit values (q-1)*d
 
 inline float bf16f(ushort u) { return as_type<float>(uint(u) << 16); }
 inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }
@@ -100,6 +101,23 @@ inline bool last_tg(device atomic_uint * ctr, uint total, ushort tid, threadgrou
 inline void scale_min_k4(int j, device const uchar * q, thread float & sc, thread float & m) {
     if (j < 4) { sc = q[j] & 63; m = q[j + 4] & 63; }
     else { sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
+}
+
+inline device const uchar * wptr(device const uchar * W, device const uchar * W2, ulong off) {
+    return off < WSPLIT ? W + off : W2 + (off - WSPLIT);
+}
+
+// diagnostic: read W2 directly at a byte offset (tests the W2 binding, bypassing wptr)
+kernel void k_probe2(device const uchar * W2 [[buffer(8)]], device uint * OUT [[buffer(2)]],
+                     constant uint4 & a [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    OUT[i] = *(device const uint *) (W2 + (ulong) a.x + (ulong) i * 4);
+}
+
+// diagnostic: read raw weight bytes through wptr (W/W2) and write them to OUT
+kernel void k_probe(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device uint * OUT [[buffer(2)]],
+                    constant uint4 & a [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    ulong off = ((ulong) a.y << 32) | a.x;
+    OUT[i] = *(device const uint *) wptr(W, W2, off + (ulong) i * 4);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -179,6 +197,71 @@ inline void dot_q6k(device const uchar * const * w, int nb, device const float *
 }
 
 template <int NR>
+inline void dot_q2_0(device const uchar * const * w, int nb, device const float * x, ushort lane, thread float * sumf) {
+    for (int i = lane; i < nb; i += 32) {
+        const device float * xb = x + i * 64;
+        for (short row = 0; row < NR; ++row) {
+            const device uchar * bp = w[row] + (ulong) i * 18;
+            const float d = float(*(device const half *) bp);
+            const device uchar * qp = bp + 2;
+            float acc = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const uchar q = qp[j];
+                acc += dot(*(device const float4 *) (xb + 4 * j),
+                           float4((int) (q & 3) - 1, (int) ((q >> 2) & 3) - 1,
+                                  (int) ((q >> 4) & 3) - 1, (int) ((q >> 6) & 3) - 1));
+            }
+            sumf[row] += acc * d;
+        }
+    }
+}
+
+// Q2_K: 256-weight block, 16 bytes of 4-bit (scale,min), 64 bytes of 2-bit q
+template <int NR>
+inline void dot_q2k(device const uchar * const * w, int ngroups, device const float * x, ushort lane, thread float * sumf) {
+    for (int g = lane; g < ngroups; g += 32) {
+        const int p = g * 16;
+        const int blk = p / 256, rem = p % 256;
+        const int hb = rem / 128, within = rem % 128;
+        const int group = within / 16, j = group / 2, which = group % 2;
+        const int sc_idx = hb * 8 + group;
+        const int qs_idx = hb * 32 + which * 16;
+        const uint shift = 2 * j;
+        for (int row = 0; row < NR; ++row) {
+            const device uchar * bp = w[row] + (ulong) blk * 84;
+            const float d  = float(*(device const half *) (bp + 80));
+            const float dm = float(*(device const half *) (bp + 82));
+            const uchar sc = *(bp + sc_idx);
+            const float dl = d * (sc & 0xF), ml = dm * (sc >> 4);
+            const device uchar * qp = bp + 16 + qs_idx;
+            float acc = 0.0f;
+            for (int l = 0; l < 16; ++l) acc += (dl * ((qp[l] >> shift) & 3) - ml) * x[p + l];
+            sumf[row] += acc;
+        }
+    }
+}
+
+template <int NR> inline void dot_q4k(device const uchar * const *, int, device const float *, ushort, thread float *);
+template <int NR> inline void dot_q6k(device const uchar * const *, int, device const float *, ushort, thread float *);
+template <int NR> inline void dot_q2_0(device const uchar * const *, int, device const float *, ushort, thread float *);
+template <int NR> inline void dot_q2k(device const uchar * const *, int, device const float *, ushort, thread float *);
+template <int NR> inline void dot_bf16(device const uchar * const *, int, device const float *, ushort, thread float *);
+
+struct DotArgs { uint row_lo, row_hi, k, x_off, out_off, type, pad[2]; };
+// diagnostic: one row through dot_q2_0/q2k, x is all ones -> sum of dequantized weights
+kernel void k_dot_probe(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                        constant DotArgs & a [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]]) {
+    device const uchar * rows[1] = { a.type == 30 ? PB + (ulong) a.row_lo : wptr(W, W2, ((ulong) a.row_hi << 32) | a.row_lo) };
+    float sum[1] = {0.0f};
+    if (a.type == 10) dot_q2k<1>(rows, a.k / 16, A + a.x_off, lane, sum);
+    else if (a.type == 12) dot_q4k<1>(rows, a.k / 256, A + a.x_off, lane, sum);
+    else if (a.type == 30) dot_bf16<1>(rows, a.k, A + a.x_off, lane, sum);
+    else dot_q2_0<1>(rows, a.k / 64, A + a.x_off, lane, sum);
+    sum[0] = simd_sum(sum[0]);
+    if (lane == 0) A[a.out_off] = sum[0];
+}
+
+template <int NR>
 inline void dot_bf16(device const uchar * const * w, int K, device const float * x, ushort lane, thread float * sumf) {
     for (int i = lane * 8; i < K; i += 256) {
         const float4 xa = *(device const float4 *) (x + i), xb = *(device const float4 *) (x + i + 4);
@@ -196,13 +279,13 @@ inline void dot_bf16(device const uchar * const * w, int K, device const float *
 
 struct EmbedArgs { uint emb_lo, emb_hi, row_bytes, norm_off, out0, out1, tok_index; float eps; };
 
-kernel void k_embed(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+kernel void k_embed(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                     constant EmbedArgs & a [[buffer(5)]], device const int * toks [[buffer(6)]], uint tok [[threadgroup_position_in_grid]],
                     ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float sh[32];
     const int t = toks[a.tok_index + tok];
     const ulong off = (ulong(a.emb_hi) << 32 | a.emb_lo) + (ulong) t * a.row_bytes;
-    device const block_q4_K * row = (device const block_q4_K *) (W + off);
+    device const block_q4_K * row = (device const block_q4_K *) wptr(W, W2, off);
     float v[9];
     float ss = 0.0f;
     for (int k = 0; k < 9; k++) {
@@ -372,7 +455,7 @@ inline void mv_epilogue(constant Seg & S, uint row, float y, device float * A, d
 }
 
 // inputs are pre-normalized; x is read straight from device memory (L1/L2 cached), no staging/barriers
-kernel void k_mv(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+kernel void k_mv(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                  device float * CS [[buffer(4)]], constant MvArgs & args [[buffer(5)]], device atomic_uint * CTR [[buffer(7)]],
                  uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]],
                  ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
@@ -383,13 +466,17 @@ kernel void k_mv(device const uchar * W [[buffer(0)]], device const uchar * PB [
     const uint row0 = (tg - S.tg_start) * MV_ROWS + sg * MV_NR;
     if (row0 < S.nrows) {
     const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
-    device const uchar * base = (S.wtype == 30) ? PB : W;
     device const uchar * wp[MV_NR];
-    for (int rr = 0; rr < MV_NR; rr++) wp[rr] = base + wbase + (ulong) min(row0 + rr, S.nrows - 1) * S.row_bytes;
+    for (int rr = 0; rr < MV_NR; rr++) {
+        const ulong off = wbase + (ulong) min(row0 + rr, S.nrows - 1) * S.row_bytes;
+        wp[rr] = (S.wtype == 30) ? PB + off : wptr(W, W2, off);
+    }
     float sumf[MV_NR] = {0, 0};
     device const float * x = A + S.in_off;
     if (S.wtype == 12) dot_q4k<MV_NR>(wp, S.K / 256, x, lane, sumf);
     else if (S.wtype == 14) dot_q6k<MV_NR>(wp, S.K / 256, x, lane, sumf);
+    else if (S.wtype == 42) dot_q2_0<MV_NR>(wp, S.K / 64, x, lane, sumf);
+    else if (S.wtype == 10) dot_q2k<MV_NR>(wp, S.K / 16, x, lane, sumf);
     else dot_bf16<MV_NR>(wp, S.K, x, lane, sumf);
     for (int rr = 0; rr < MV_NR; rr++) {
         const float y = simd_sum(sumf[rr]);
@@ -694,14 +781,116 @@ kernel void k_attn(device const uchar * PB [[buffer(1)]], device float * A [[buf
     }
 }
 
+
+// ---- single-query decode attention over the KV cache, split by keys. One TG = one key split x one KV group;
+// 4 warps each take every 4th key, keep a partial online softmax in registers, merge in threadgroup memory, and
+// write one [m, l, o] partial per head. No atomics, no cross-dispatch combine: deterministic.
+struct QAttnArgs {
+    uint pos, nkeys, first_pos, ring, cap, k_base, v_base;
+    uint qp_off, rp_off, sink_off, part_off, relbias_w;
+    uint kps, nsplit, sp0, pad;
+    int kpos0; uint pad2, pad3;
+};
+
+kernel void k_attn_q1(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
+                      constant QAttnArgs & a [[buffer(5)]],
+                      uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup half qs[3][HD];
+    threadgroup float rs[3][NREL];
+    threadgroup float4 os_[4][3][32];
+    threadgroup float ms_[4][3], ls_[4][3];
+    const uint g = tgp.y, sp = tgp.x, H0 = g * 3;
+    const uint j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
+    for (uint i = tid; i < 3 * HD; i += 128) { const uint h = i / HD, d = i % HD; qs[h][d] = half(A[a.qp_off + (H0 + h) * HD + d]); }
+    if (tid < 3 * NREL) { const uint h = tid / NREL, r = tid % NREL; rs[h][r] = A[a.rp_off + (H0 + h) * NREL + r]; }
+    float sk[3];
+    for (int h = 0; h < 3; h++) sk[h] = A[a.sink_off + H0 + h];
+    device const float * relb = (device const float *) (PB + a.relbias_w);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m[3] = {-INFINITY, -INFINITY, -INFINITY}, l[3] = {0, 0, 0};
+    float4 o[3] = {0, 0, 0};
+    for (uint jb = j0 + sg * 32; jb < j1; jb += 128) {
+        const uint j = jb + lane;
+        const bool valid = j < j1;
+        const uint p = a.first_pos + (valid ? j : j1 - 1);
+        const uint idx = a.ring ? (p % a.cap) : (uint) ((int) p - a.kpos0);
+        float acc[3] = {0, 0, 0};
+#ifdef KV8
+        device const kv_t * krow = KV + a.k_base + (g * a.cap + idx) * HD;
+        const float ks = kv_vscale(krow);
+        device const packed_char4 * kr = (device const packed_char4 *) krow;
+        for (int c = 0; c < HD / 4; c++) {
+            const float4 kf = float4(char4(kr[c])) * ks;
+            for (int h = 0; h < 3; h++) acc[h] += dot(float4(((threadgroup const half4 *) qs[h])[c]), kf);
+        }
+#else
+        device const half4 * kr = (device const half4 *) (KV + a.k_base + (g * a.cap + idx) * HD);
+        for (int c = 0; c < HD / 4; c++) {
+            const float4 kf = float4(kr[c]);
+            for (int h = 0; h < 3; h++) acc[h] += dot(float4(((threadgroup const half4 *) qs[h])[c]), kf);
+        }
+#endif
+        const uint d = a.pos - p;
+        if (d < EXT) {
+            const device float * rb = relb + d * NREL;
+            for (int h = 0; h < 3; h++) for (int i = 0; i < NREL; i++) acc[h] += rs[h][i] * rb[i];
+        }
+        float pr[3];
+        for (int h = 0; h < 3; h++) {
+            const float t = valid ? acc[h] - sk[h] : -INFINITY;
+            const float mx = max(m[h], simd_max(t));
+            const float alpha = m[h] == -INFINITY ? 0.0f : exp(m[h] - mx);
+            pr[h] = exp(t - mx);
+            m[h] = mx;
+            l[h] = l[h] * alpha + simd_sum(pr[h]);
+            o[h] *= alpha;
+        }
+        for (uint q = 0; q < 32; q++) {
+            const uint jq = jb + q;
+            if (jq >= j1) break;
+            const uint pq = a.first_pos + jq;
+            const uint iq = a.ring ? (pq % a.cap) : (uint) ((int) pq - a.kpos0);
+#ifdef KV8
+            device const kv_t * vrow = KV + a.v_base + (g * a.cap + iq) * HD;
+            const float4 vf = float4(char4(*(device const packed_char4 *) (vrow + lane * 4))) * kv_vscale(vrow);
+#else
+            const float4 vf = float4(*(device const half4 *) (KV + a.v_base + (g * a.cap + iq) * HD + lane * 4));
+#endif
+            for (int h = 0; h < 3; h++) o[h] += simd_shuffle(pr[h], (ushort) q) * vf;
+        }
+    }
+    if (lane == 0) for (int h = 0; h < 3; h++) { ms_[sg][h] = m[h]; ls_[sg][h] = l[h]; }
+    for (int h = 0; h < 3; h++) os_[sg][h][lane] = o[h];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < HD) {
+        const uint li = tid / 4, c = tid % 4;
+        for (int h = 0; h < 3; h++) {
+            float M = -INFINITY;
+            for (int s4 = 0; s4 < 4; s4++) M = max(M, ms_[s4][h]);
+            float L = 0, O = 0;
+            for (int s4 = 0; s4 < 4; s4++) {
+                if (ms_[s4][h] == -INFINITY) continue;
+                const float w = exp(ms_[s4][h] - M);
+                L += w * ls_[s4][h];
+                O += w * ((threadgroup const float *) (&os_[s4][h][li]))[c];
+            }
+            device float * P = A + a.part_off + ((H0 + h) * a.nsplit + a.sp0 + sp) * (HD + 2);
+            if (tid == 0) { P[0] = M; P[1] = L; }
+            P[2 + tid] = O;
+        }
+    }
+}
+
 // combine split partials (+ zero-logit sink) and apply the sigmoid output gate. grid: NH TGs x 128 threads
-struct CombineArgs { uint part_off, nsplit, gate_off, out_off; };
+struct CombineArgs { uint part_off, nsplit, gate_off, out_off, sink_off; };
 kernel void k_attn_combine(device float * A [[buffer(2)]], constant CombineArgs & a [[buffer(5)]],
                            uint h [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     device const float * P = A + a.part_off + h * a.nsplit * (HD + 2);
-    float M = 0.0f;  // sink logit
+    const float sk = 0.0f;
+    float M = sk;
     for (uint s = 0; s < a.nsplit; s++) M = max(M, P[s * (HD + 2)]);
-    float L = exp(-M), o = 0;
+    float L = exp(sk - M), o = 0;
     for (uint s = 0; s < a.nsplit; s++) {
         const float w = exp(P[s * (HD + 2)] - M);
         L += w * P[s * (HD + 2) + 1];
@@ -718,7 +907,7 @@ kernel void k_attn_combine(device float * A [[buffer(2)]], constant CombineArgs 
 struct MoeArgs {
     uint logits_off, bias_off, sel_off, x_off;
     int  norm_off, ss_off, ss_n; float eps;
-    uint gu_lo, gu_hi, gu_expert_bytes, gu_row_bytes;
+    uint gu_lo, gu_hi, gu_expert_bytes, gu_row_bytes, gu_type;
     uint act_off; float wscale, beta, lbeta;
     uint dn_lo, dn_hi, dn_expert_bytes, dn_row_bytes;
     uint dn_type, out_off; int res_off; uint cs_off;
@@ -751,16 +940,18 @@ kernel void k_topk(device const uchar * PB [[buffer(1)]], device float * A [[buf
 }
 
 // grid: (FF / GU_NSG, TOPK); each simdgroup computes gate row i and up row i of one expert -> SiTU
-kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+kernel void k_moe_gu(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                      constant MoeArgs & a [[buffer(5)]],
                      uint2 tgp [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint k = tgp.y;
     const int e = (int) A[a.sel_off + k];
     const uint i = tgp.x * GU_NSG + sg;
     const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
-    device const uchar * wp[2] = { W + base + (ulong) i * a.gu_row_bytes, W + base + (ulong) (FF + i) * a.gu_row_bytes };
+    device const uchar * wp[2] = { wptr(W, W2, base + (ulong) i * a.gu_row_bytes), wptr(W, W2, base + (ulong) (FF + i) * a.gu_row_bytes) };
     float sumf[2] = {0, 0};
-    dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
+    if (a.gu_type == 42) dot_q2_0<2>(wp, E / 64, A + a.x_off, lane, sumf);
+    else if (a.gu_type == 10) dot_q2k<2>(wp, E / 16, A + a.x_off, lane, sumf);
+    else dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
     const float gt = simd_sum(sumf[0]), up = simd_sum(sumf[1]);
     if (lane == 0) {
         const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
@@ -778,7 +969,19 @@ inline void down_rows(device const uchar * eb, uint row0, uint row_bytes, uint t
     for (int rr = 0; rr < NR; rr++) {
         device const uchar * rowp = eb + (ulong) (row0 + rr) * row_bytes;
         float sum = 0;
-        if (type == 8) {
+        if (type == 42) {
+            // b is a 32-weight index; Q2_0 blocks hold 64 weights
+            const device uchar * bp = rowp + (ulong) (b / 2) * 18;
+            const float d = float(*(device const half *) bp);
+            const device uchar * qp = bp + 2 + (b % 2) * 8;
+            float sum = 0;
+            for (int i = 0; i < 8; ++i) {
+                const uchar q = qp[i];
+                sum += dot(xv[i], float4((int) (q & 3) - 1, (int) ((q >> 2) & 3) - 1,
+                                         (int) ((q >> 4) & 3) - 1, (int) ((q >> 6) & 3) - 1));
+            }
+            acc[rr] += wk * sum * d;
+        } else if (type == 8) {
             device const block_q8_0 * bq = (device const block_q8_0 *) rowp + b;
             device const packed_char4 * q = (device const packed_char4 *) bq->qs;
             for (int i = 0; i < 8; i++) sum += dot(xv[i], float4(char4(q[i])));
@@ -800,7 +1003,7 @@ inline void down_rows(device const uchar * eb, uint row0, uint row_bytes, uint t
     }
 }
 
-kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                        device float * CS [[buffer(4)]], constant MoeArgs & a [[buffer(5)]],
                        uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
@@ -812,7 +1015,7 @@ kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar 
         float4 xv[8];
         for (int i = 0; i < 8; i++) xv[i] = x4[i];
         const int e = (int) A[a.sel_off + k];
-        down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        down_rows<DN_NR>(wptr(W, W2, base + (ulong) e * a.dn_expert_bytes), row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
     }
     for (int rr = 0; rr < DN_NR; rr++) {
         const float y = simd_sum(acc[rr]);
@@ -860,4 +1063,17 @@ kernel void k_argmax2(device float * A [[buffer(2)]], constant ArgmaxArgs & a [[
     const float m = simd_max(best);
     int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
     if (lane == 0) toks[a.out_index] = c;
+}
+
+
+// diagnostic: one Q2_0 down row, first 32 weights, x = ones
+struct DownArgs { uint row_lo, row_hi, row_bytes, type, x_off, out_off, pad[2]; };
+kernel void k_down_probe(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device float * A [[buffer(2)]],
+                         constant DownArgs & a [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]]) {
+    device const uchar * eb = wptr(W, W2, ((ulong) a.row_hi << 32) | a.row_lo);
+    float4 xv[8];
+    for (int i = 0; i < 8; ++i) xv[i] = *(device const float4 *) (A + a.x_off + i * 4);
+    float acc[1] = {0.0f};
+    down_rows<1>(eb, 0, a.row_bytes, a.type, 0, xv, 1.0f, acc);
+    if (lane == 0) A[a.out_off] = acc[0];
 }

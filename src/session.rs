@@ -16,6 +16,7 @@ pub struct Session<'a> {
     /// a sampled token not yet fed through the model (it becomes the first input of the next step)
     pending: Option<u32>,
     pub stats: Stats,
+    pub hist: Vec<u32>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -26,10 +27,12 @@ pub struct Stats { pub prompt_tokens: usize, pub prompt_time: Duration, pub gen_
 impl<'a> Session<'a> {
     pub fn new(eng: &'a Engine, tk: &'a Tokenizer) -> Session<'a> {
         eng.reset();
-        Session { eng, tk, n_past: 0, pending: None, stats: Stats::default() }
+        Session { eng, tk, n_past: 0, pending: None, stats: Stats::default(), hist: Vec::new() }
     }
 
     pub fn ctx_left(&self) -> usize { self.eng.max_ctx.saturating_sub(self.n_past + 1) }
+    /// a sampled token that is emitted but not yet in the KV cache
+    pub fn pending_token(&self) -> Option<u32> { self.pending }
 
     /// Feed `toks` (preceded by any pending sampled token) through the model in prefill chunks.
     /// Returns the greedy next token (argmax of the last position); logits stay available in the engine.
@@ -40,6 +43,18 @@ impl<'a> Session<'a> {
         assert!(self.n_past + all.len() < self.eng.max_ctx, "context full ({} tokens)", self.eng.max_ctx);
         let t0 = Instant::now();
         self.eng.tier_leave(self.n_past);       // (--kv-disk) a prefill attends through the whole cache in memory
+        if std::env::var("INK_SCALAR_PREFILL").is_ok() {
+            // token-by-token through the decode kernels (diagnostic / M1 fallback for the batched prefill)
+            for &t in &all {
+                self.eng.set_tokens(self.n_past, &[t]);
+                self.eng.gen_reserve(self.n_past);
+                self.eng.step(self.n_past, true, true).waitUntilCompleted();
+                self.n_past += 1;
+            }
+            self.stats.prompt_tokens += all.len();
+            self.stats.prompt_time += t0.elapsed();
+            return self.eng.token_at(self.n_past);
+        }
         self.eng.set_tokens(self.n_past, &all);
         let end = self.n_past + all.len();
         self.eng.reserve(end + 1, true);
@@ -56,7 +71,9 @@ impl<'a> Session<'a> {
             p0 += t;
         }
         last.unwrap().waitUntilCompleted();
+        if std::env::var("INK_WARM_AFTER").is_ok() || !self.eng.hgemm { self.eng.warm(); }
         self.n_past = end;
+        self.hist.extend_from_slice(&all);
         self.stats.prompt_tokens += all.len();
         self.stats.prompt_time += t0.elapsed();
         self.eng.token_at(end)
@@ -73,6 +90,75 @@ impl<'a> Session<'a> {
         let eos = self.tk.eos;
         eng.release_batch();      // the prefill arena is not needed while generating
         let mut tok = if sampler.greedy() { first } else { sampler.sample(eng.logits()) };
+        // M1 has no tensor path: the pipelined decode-step path (q1 attention + batched controllers) is faster
+        // and exact. `INK_STEP_DECODE=0` restores the old prefill-per-token path.
+        let step_decode = std::env::var("INK_STEP_DECODE").map(|v| v != "0").unwrap_or(!self.eng.hgemm);
+        if !step_decode && (std::env::var("INK_PREFILL_DECODE").is_ok() || !self.eng.hgemm) {
+            let mut n = 1usize;
+            let eos = self.tk.eos;
+            let spec = std::env::var("INK_SPEC").is_ok() && sampler.greedy();
+            let log = std::env::var("INK_DRAFT_LOG").is_ok();
+            let (mut hits, mut tries) = (0usize, 0usize);
+            self.hist.push(tok);
+            let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
+            while !stop {
+                if spec {
+                    let room = max.saturating_sub(n);
+                    if room == 0 { break; }
+                    let mut draft = if std::env::var("INK_NO_DRAFT").is_ok() { Vec::new() } else { ngram_draft(&self.hist, std::env::var("INK_SPEC_D").ok().and_then(|v| v.parse().ok()).unwrap_or(4).min(room.saturating_sub(1))) };
+                    if draft.len() + 1 > self.ctx_left().saturating_sub(1) {
+                        draft.truncate(self.ctx_left().saturating_sub(2));
+                    }
+                    let t = 1 + draft.len();
+                    let mut inputs = Vec::with_capacity(t);
+                    inputs.push(tok);
+                    inputs.extend_from_slice(&draft);
+                    eng.set_tokens(self.n_past, &inputs);
+                    eng.gen_reserve(self.n_past + t);
+                    eng.ensure_batch(t);
+                    let cb = eng.gpu.cmd();
+                    eng.encode_prefill(&cb, self.n_past, t, false, false);
+                    cb.commit(); cb.waitUntilCompleted();
+                    let mut q = 0usize;
+                    while q < draft.len() && eng.token_at(self.n_past + q + 1) == draft[q] { q += 1; }
+                    let mut outs = Vec::with_capacity(q + 1);
+                    for r in 0..=q { outs.push(eng.token_at(self.n_past + r + 1)); }
+                    if q < draft.len() { eng.restore_cs(q); }
+                    self.n_past += q + 1;
+                    for &o in &outs {
+                        self.hist.push(o);
+                        n += 1;
+                        if o == eos || !on_token(o) || n >= max || self.ctx_left() < 2 { stop = true; }
+                    }
+                    tok = *outs.last().unwrap();
+                    if log { tries += draft.len(); hits += q; }
+                } else {
+                    let draft = if log { ngram(&self.hist) } else { None };
+                    eng.set_tokens(self.n_past, &[tok]);
+                    eng.gen_reserve(self.n_past);
+                    eng.ensure_batch(1);
+                    let cb = eng.gpu.cmd();
+                    eng.encode_prefill(&cb, self.n_past, 1, true, true);
+                    cb.commit(); cb.waitUntilCompleted();
+                    self.n_past += 1;
+                    tok = eng.token_at(self.n_past);
+                    self.hist.push(tok);
+                    if let Some(d) = draft { tries += 1; if d == tok { hits += 1; } }
+                    n += 1;
+                    stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
+                }
+            }
+            if log { eprintln!("[inkling] ngram draft {hits}/{tries}"); }
+            if let Ok(path) = std::env::var("INK_DUMP_HIST") {
+                let mut bytes = Vec::with_capacity(self.hist.len() * 4);
+                for t in &self.hist { bytes.extend_from_slice(&t.to_le_bytes()); }
+                std::fs::write(path, bytes).ok();
+            }
+            self.pending = Some(tok);
+            self.stats.gen_tokens += n;
+            self.stats.gen_time += t0.elapsed();
+            return n;
+        }
         let mut n = 1usize;
         let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
         if sampler.greedy() {
@@ -169,4 +255,23 @@ impl Renderer {
         if self.thinking && self.show_thinking { let _ = write!(out, "\x1b[0m"); }
         let _ = out.flush();
     }
+}
+
+fn ngram(h: &[u32]) -> Option<u32> {
+    ngram_draft(h, 1).first().copied()
+}
+
+fn ngram_draft(h: &[u32], max: usize) -> Vec<u32> {
+    if max == 0 { return Vec::new(); }
+    for l in (2..=16).rev() {
+        if h.len() <= l { continue; }
+        let suf = &h[h.len() - l..];
+        for i in (0..h.len() - l).rev() {
+            if &h[i..i + l] == suf && i + l < h.len() {
+                let e = (i + l + max).min(h.len());
+                return h[i + l..e].to_vec();
+            }
+        }
+    }
+    Vec::new()
 }

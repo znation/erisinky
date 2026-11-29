@@ -39,6 +39,37 @@ inline void deq16(device const uchar * row, uint wtype, uint k0, thread half * o
         for (int i = 0; i < 4; i++) o[i] = half4(char4(q[i])) * d;
         return;
     }
+    if (wtype == 10) {          // Q2_K: 16 weights of a 256-weight block
+        const int blk = k0 / 256, rem = k0 % 256;
+        const int hb = rem / 128, within = rem % 128;
+        const int group = within / 16, j = group / 2, which = group % 2;
+        const device uchar * bp = row + (ulong) blk * 84;
+        const float d  = float(*(device const half *) (bp + 80));
+        const float dm = float(*(device const half *) (bp + 82));
+        const uchar sc = *(bp + hb * 8 + group);
+        const float dl = d * (sc & 0xF), ml = dm * (sc >> 4);
+        const device uchar * qp = bp + 16 + hb * 32 + which * 16;
+        const uint shift = 2 * j;
+        thread half4 * o = (thread half4 *) out;
+        for (int i = 0; i < 4; ++i) {
+            o[i] = half4(float4(dl * ((qp[4*i+0] >> shift) & 3) - ml, dl * ((qp[4*i+1] >> shift) & 3) - ml,
+                                dl * ((qp[4*i+2] >> shift) & 3) - ml, dl * ((qp[4*i+3] >> shift) & 3) - ml));
+        }
+        return;
+    }
+    if (wtype == 42) {          // Q2_0: 16 weights of a 64-weight block, (q-1)*d
+        const uint blk = k0 / 64, w = k0 % 64;
+        const device uchar * bp = row + (ulong) blk * 18;
+        const half d = *(device const half *) bp;
+        const device uchar * qp = bp + 2 + w / 4;
+        thread half4 * o = (thread half4 *) out;
+        for (int i = 0; i < 4; ++i) {
+            const uchar q = qp[i];
+            o[i] = half4(float4((int) (q & 3) - 1, (int) ((q >> 2) & 3) - 1,
+                                (int) ((q >> 4) & 3) - 1, (int) ((q >> 6) & 3) - 1)) * d;
+        }
+        return;
+    }
     if (wtype == 30) {          // BF16: the upper half of a float
         device const packed_ushort4 * p = (device const packed_ushort4 *) ((device const ushort *) row + k0);
         thread half4 * o = (thread half4 *) out;
@@ -116,7 +147,7 @@ struct GemmTile {
 };
 
 // Y[t][n] = sum_k X[t][k] W[n][k]; grid: (row tiles over all segments, token tiles); 128 threads
-kernel void k_gemm(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+kernel void k_gemm(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                    constant GemmArgs & args [[buffer(5)]],
                    uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
@@ -128,7 +159,7 @@ kernel void k_gemm(device const uchar * W [[buffer(0)]], device const uchar * PB
     constant GSeg & S = args.seg[si];
     const uint r0 = (tgp.x - S.tile_start) * GM_BM, t0 = tgp.y * GM_BN;
     const uint T = args.T, K = S.K;
-    device const uchar * wb = (S.wsrc ? PB : W) + (ulong(S.w_hi) << 32 | S.w_lo);
+    const ulong wo = ulong(S.w_hi) << 32 | S.w_lo; device const uchar * wb = S.wsrc ? PB + wo : wptr(W, W2, wo);
     const uint wr = tid / 2, wh = tid % 2;
     const uint xt = tid / 4, xk = (tid % 4) * 8;
     const bool wvalid = r0 + wr < S.nrows, xvalid = t0 + xt < T;
@@ -173,7 +204,7 @@ struct MoeGemmArgs {
     float beta, lbeta, pad2, pad3;
 };
 
-kernel void k_moe_gemm(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmArgs & a [[buffer(5)]],
+kernel void k_moe_gemm(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device float * A [[buffer(2)]], constant MoeGemmArgs & a [[buffer(5)]],
                        uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                        ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup half sa[GM_BM * GM_BK];
@@ -189,7 +220,7 @@ kernel void k_moe_gemm(device const uchar * W [[buffer(0)]], device float * A [[
     uint row;
     if (a.situ) row = (wr < 32) ? tgp.x * 32 + wr : FF + tgp.x * 32 + (wr - 32);
     else row = tgp.x * GM_BM + wr;
-    device const uchar * wrow = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) row * a.row_bytes;
+    device const uchar * wrow = wptr(W, W2, (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) row * a.row_bytes);
     const uint xt = tid / 4, xk = (tid % 4) * 8;
     const bool xvalid = xt < cnt;
     const uint arow = as0 + min(xt, cnt - 1);
@@ -396,18 +427,44 @@ kernel void k_postconv_b(device const uchar * PB [[buffer(1)]], device float * A
 }
 
 // ---- conv-state update after a chunk: state <- last 3 raw inputs. grid (nch/256), 256 threads
-struct StateArgs { uint x_off, ldx, cs_off, nch, T, pad0, pad1, pad2; };
-kernel void k_state_upd(device float * A [[buffer(2)]], device float * CS [[buffer(4)]], constant StateArgs & a [[buffer(5)]],
+struct StateArgs { uint x_off, ldx, cs_off, nch, T, hist_off, hist_stride, pad; };
+kernel void k_state_upd(device float * A [[buffer(2)]], device float * CS [[buffer(4)]],
+                        device float * H [[buffer(9)]], constant StateArgs & a [[buffer(5)]],
                         uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     const uint c = tg * 256 + tid;
     if (c >= a.nch) return;
     device float * h = CS + a.cs_off + c * 3;
+    const float h0 = h[0], h1 = h[1], h2 = h[2];
+    float x[8];
+    for (uint j = 0; j < a.T && j < 8; j++) x[j] = A[a.x_off + j * a.ldx + c];
+    // optional per-token history of the whole conv state, for speculative rollback
+    if (a.hist_stride != 0) {
+        for (uint j = 0; j < a.T; j++) {
+            float s0, s1, s2;
+            if (j == 0) { s0 = h1; s1 = h2; s2 = x[0]; }
+            else if (j == 1) { s0 = h2; s1 = x[0]; s2 = x[1]; }
+            else { s0 = x[j - 2]; s1 = x[j - 1]; s2 = x[j]; }
+            device float * d = H + a.hist_off + j * a.hist_stride + c * 3;
+            d[0] = s0; d[1] = s1; d[2] = s2;
+        }
+    }
     float v[3];
     for (int j = 0; j < 3; j++) {   // new h[j] = seq[T + j] where seq = [h0 h1 h2 x0 .. x_{T-1}]
         const int s = int(a.T) + j;
         v[j] = s >= 3 ? A[a.x_off + (s - 3) * a.ldx + c] : h[s];
     }
     h[0] = v[0]; h[1] = v[1]; h[2] = v[2];
+}
+
+struct CsRollArgs { uint row, rows, nch, nslots; };
+kernel void k_cs_restore(device float * CS [[buffer(4)]], device const float * H [[buffer(9)]], constant CsRollArgs & a [[buffer(5)]],
+                         uint slot [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    if (slot >= a.nslots) return;
+    for (uint c = tid; c < a.nch; c += 256) {
+        device const float * s = H + ((slot * a.rows + a.row) * a.nch + c) * 3;
+        device float * d = CS + (slot * a.nch + c) * 3;
+        d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+    }
 }
 
 // ---- K/V row copies between a sliding-window ring (KV, cap keys per group) and the linear prefill scratch (in the arena A).
@@ -487,7 +544,7 @@ kernel void k_kvprep_b(device const uchar * PB [[buffer(1)]], device float * A [
     if (tid < 48) A[a.rp_off + t * (NH * NREL) + (g * 3 + tid / 16) * NREL + tid % 16] = r * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * tau;
     const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
     const float k = kv[0] * kf, v = kv[1] * vf;
-    const uint idx = (uint) ((int) pos - a.kpos0);
+    const uint idx = a.ring ? (pos % a.cap) : (uint) ((int) pos - a.kpos0);
 #ifdef KV8
     const uint ck = kv_code(max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf);
     const uint cv = kv_code(max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf);
@@ -501,11 +558,11 @@ kernel void k_kvprep_b(device const uchar * PB [[buffer(1)]], device float * A [
 
 // ---- batched causal attention: TG = (8-token query tile, kv group g) -> 24 query rows. 128 threads.
 // keys are read from the KV cache (chunk keys already written). sink = zero logit (init m=0, l=1).
-#define AQT 8
 struct AttnBArgs {
     uint T, p0, ring, cap, k_base, v_base, window, qp_off;
     uint rp_off, sink_off, gate_off, out_off, relbias_w, ghalf; int kpos0; uint pad2;   // ghalf: half gate array; kpos0: position of K/V index 0
 };
+template <int AQT>
 kernel void k_attn_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
                      constant AttnBArgs & a [[buffer(5)]],
                      uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
@@ -600,7 +657,7 @@ typedef mpp::tensor_ops::matmul2d<
     mpp::tensor_ops::matmul2d_descriptor(GM_BN, GM_BM, GM_BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
     execution_simdgroups<4>> GemmOp;
 
-kernel void k_gemm_t(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+kernel void k_gemm_t(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                      constant GemmArgs & args [[buffer(5)]],
                      uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup half sa[GM_BM * GM_BK];
@@ -611,7 +668,7 @@ kernel void k_gemm_t(device const uchar * W [[buffer(0)]], device const uchar * 
     constant GSeg & S = args.seg[si];
     const uint r0 = (tgp.x - S.tile_start) * GM_BM, t0 = tgp.y * GM_BN;
     const uint T = args.T, K = S.K;
-    device const uchar * wb = (S.wsrc ? PB : W) + (ulong(S.w_hi) << 32 | S.w_lo);
+    const ulong wo = ulong(S.w_hi) << 32 | S.w_lo; device const uchar * wb = S.wsrc ? PB + wo : wptr(W, W2, wo);
     const uint wr = tid / 2, wh = tid % 2;
     const uint xt = tid / 4, xk = (tid % 4) * 8;
     const bool wvalid = r0 + wr < S.nrows, xvalid = t0 + xt < T;
@@ -645,7 +702,7 @@ kernel void k_gemm_t(device const uchar * W [[buffer(0)]], device const uchar * 
     }
 }
 
-kernel void k_moe_gemm_t(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmArgs & a [[buffer(5)]],
+kernel void k_moe_gemm_t(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device float * A [[buffer(2)]], constant MoeGemmArgs & a [[buffer(5)]],
                          uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup half sa[GM_BM * GM_BK];
     threadgroup half sb[GM_BN * GM_BK];
@@ -659,7 +716,7 @@ kernel void k_moe_gemm_t(device const uchar * W [[buffer(0)]], device float * A 
     uint row;
     if (a.situ) row = (wr < 32) ? tgp.x * 32 + wr : FF + tgp.x * 32 + (wr - 32);
     else row = tgp.x * GM_BM + wr;
-    device const uchar * wrow = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) row * a.row_bytes;
+    device const uchar * wrow = wptr(W, W2, (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) row * a.row_bytes);
     const uint xt = tid / 4, xk = (tid % 4) * 8;
     const bool xvalid = xt < cnt;
     const uint arow = as0 + min(xt, cnt - 1);
@@ -1139,7 +1196,7 @@ inline void wstage(device const uchar * wr, uint wtype, uint k0, uint hp, thread
 struct HSeg { uint w_lo, w_hi, row_bytes, wtype, nrows, K, tile_start, xh_off, out_off, ldo, wsrc, hout; };   // hout: half output [T][ldo]
 struct GemmHArgs { uint nseg, T, pad0, pad1; HSeg seg[10]; };
 template <int NSG>
-kernel void k_gemm_sg(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+kernel void k_gemm_sg(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                       constant GemmHArgs & args [[buffer(5)]], uint2 tgq [[threadgroup_position_in_grid]],
                       ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half sa[2][HB_M * HB_K];
@@ -1156,7 +1213,7 @@ kernel void k_gemm_sg(device const uchar * W [[buffer(0)]], device const uchar *
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
     const bool wact = tid < 128;
     const uint widx = tid * 16, hp = (widx % HB_K) / 16;
-    device const uchar * wr = (S.wsrc ? PB : W) + (ulong(S.w_hi) << 32 | S.w_lo) + (ulong) min(r0 + widx / HB_K, S.nrows - 1) * S.row_bytes;
+    const ulong wo = ulong(S.w_hi) << 32 | S.w_lo; device const uchar * wr = S.wsrc ? PB + wo + (ulong) min(r0 + widx / HB_K, S.nrows - 1) * S.row_bytes : wptr(W, W2, wo + (ulong) min(r0 + widx / HB_K, S.nrows - 1) * S.row_bytes);
     WHead wh; half4 wv[4];
     if (wact) { wstage(wr, S.wtype, 0, hp, wh, wv); for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1182,8 +1239,8 @@ kernel void k_gemm_sg(device const uchar * W [[buffer(0)]], device const uchar *
     auto tC = tensor(A + S.out_off + (ulong) t0 * S.ldo + r0, dextents<int32_t, 2>(min(HB_M, (int) (S.nrows - r0)), nt), array<int, 2>({1, (int) S.ldo}));
     cT.store(tC);
 }
-template [[host_name("k_gemm_sg8")]] kernel void k_gemm_sg<8>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort);
-template [[host_name("k_gemm_sg4")]] kernel void k_gemm_sg<4>(device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_gemm_sg8")]] kernel void k_gemm_sg<8>(device const uchar *, device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_gemm_sg4")]] kernel void k_gemm_sg<4>(device const uchar *, device const uchar *, device const uchar *, device float *, constant GemmHArgs &, uint2, ushort, ushort);
 
 // grouped MoE GEMM (contiguous half rows per tile: gathered gate_up input / act rows). grid (tiles, column blocks).
 // situ=1: rows = 32 gate + 32 up of column block y; SiTU * routing weight in registers -> half act [A][FF]. situ=0: half out [A][ldo].
@@ -1192,7 +1249,7 @@ struct MoeGemmHArgs {
     uint tiles_off, ntiles_off, out_off, ldo, situ, aw_off; float beta, lbeta;
 };
 template <int NSG>
-kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
+kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device float * A [[buffer(2)]], constant MoeGemmHArgs & a [[buffer(5)]],
                      uint2 tgq [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half sa[2][HB_M * HB_K];
     const uint cb = tgq.y;
@@ -1210,7 +1267,7 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
     const bool wact = tid < 128;
     const uint widx = tid * 16, rr = widx / HB_K, hp = (widx % HB_K) / 16;
     const uint wrow = a.situ ? ((rr < 32) ? cb * 32 + rr : FF + cb * 32 + (rr - 32)) : cb * HB_M + rr;
-    device const uchar * wr = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes;
+    device const uchar * wr = wptr(W, W2, (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes);
     WHead wh; half4 wv[4];
     if (wact) { wstage(wr, a.wtype, 0, hp, wh, wv); for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1246,8 +1303,10 @@ kernel void k_moe_sg(device const uchar * W [[buffer(0)]], device float * A [[bu
         }
     }
 }
-template [[host_name("k_moe_sg8")]] kernel void k_moe_sg<8>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
-template [[host_name("k_moe_sg4")]] kernel void k_moe_sg<4>(device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_moe_sg8")]] kernel void k_moe_sg<8>(device const uchar *, device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_moe_sg4")]] kernel void k_moe_sg<4>(device const uchar *, device const uchar *, device float *, constant MoeGemmHArgs &, uint2, ushort, ushort);
+template [[host_name("k_attn_b8")]] kernel void k_attn_b<8>(device const uchar *, device float *, device kv_t *, constant AttnBArgs &, uint2, ushort);
+template [[host_name("k_attn_b1")]] kernel void k_attn_b<1>(device const uchar *, device float *, device kv_t *, constant AttnBArgs &, uint2, ushort);
 
 // ---- loop controllers, gain/forget GEMM with the apply fused into the epilogue (fp16 path).
 // TG = (128-token tile, job, 32-channel block): rows = 32 gain + 32 forget rows of the block, K = 64 (the controller state g, half).

@@ -68,6 +68,7 @@ const KV_CAP0: usize = 64;
 pub const NTC: usize = 2;
 const MOE_CLS: [(&str, usize, usize); NTC] = [("k_moe_sg8", 128, 256), ("k_moe_sg4", 64, 128)];
 pub const MAX_SPLIT: usize = 256;
+pub const MAX_SPEC: usize = 4;
 
 /// kernel classes, for skip-mask profiling
 pub const CLS_NAMES: &[&str] = &["embed", "mix_attn", "qkv", "attn", "combine", "wo", "mix_ffn", "router", "moe_gu", "moe_down",
@@ -80,10 +81,10 @@ const C_MIXF: u32 = 6; const C_ROUTER: u32 = 7; const C_GU: u32 = 8; const C_DOW
 const C_OMIX: u32 = 12; const C_LMHEAD: u32 = 13; const C_ARGMAX: u32 = 14;
 
 pub const KERNELS: &[&str] = &[
-    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
+    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_q1", "k_attn_combine", "k_cs_restore",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
-    "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
+    "k_probe", "k_probe2", "k_dot_probe", "k_down_probe", "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_attn_b8", "k_attn_b1", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_touch",
 ];
 
@@ -125,13 +126,22 @@ struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
 /// the last one a summary of the evicted keys with score bias `lastbias`); keys from position `r0` on are untouched
 pub struct Prune { bag: Buf, rows: usize, r0: usize, lastbias: f32, use_sum: bool }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct CombineArgs { part_off: u32, nsplit: u32, gate_off: u32, out_off: u32 }
+struct CombineArgs { part_off: u32, nsplit: u32, gate_off: u32, out_off: u32, sink_off: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct CsRollArgs { row: u32, rows: u32, nch: u32, nslots: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QAttnArgs {
+    pos: u32, nkeys: u32, first_pos: u32, ring: u32, cap: u32, k_base: u32, v_base: u32,
+    qp_off: u32, rp_off: u32, sink_off: u32, part_off: u32, relbias_w: u32,
+    kps: u32, nsplit: u32, sp0: u32, pad: u32,
+    kpos0: i32, pad2: u32, pad3: u32,
+}
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct MoeArgs {
     logits_off: u32, bias_off: u32, sel_off: u32, x_off: u32,
     norm_off: i32, ss_off: i32, ss_n: i32, eps: f32,
-    gu_lo: u32, gu_hi: u32, gu_expert_bytes: u32, gu_row_bytes: u32,
+    gu_lo: u32, gu_hi: u32, gu_expert_bytes: u32, gu_row_bytes: u32, gu_type: u32,
     act_off: u32, wscale: f32, beta: f32, lbeta: f32,
     dn_lo: u32, dn_hi: u32, dn_expert_bytes: u32, dn_row_bytes: u32,
     dn_type: u32, out_off: u32, res_off: i32, cs_off: u32,
@@ -179,7 +189,7 @@ struct MoeCombArgs { yd_off: u32, inv_off: u32, sel_off: u32, out_off: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct ConvBArgs { y_off: u32, ldy: u32, res_off: u32, out_off: u32, cs_off: u32, convw_off: u32, has_res: u32, pad: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct StateArgs { x_off: u32, ldx: u32, cs_off: u32, nch: u32, t: u32, pad: [u32; 3] }
+struct StateArgs { x_off: u32, ldx: u32, cs_off: u32, nch: u32, t: u32, hist_off: u32, hist_stride: u32, pad: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct KvPrepArgs {
     t: u32, p0: u32, ring: u32, cap: u32, k_base: u32, v_base: u32, cs_off: u32, q_off: u32,
@@ -300,7 +310,7 @@ impl Pb {
 pub struct Arena {
     pub q: u32, pub gate: u32, pub k: u32, pub v: u32, pub rel: u32, pub sink: u32, pub kdyn: u32, pub vdyn: u32,
     pub attn_g: u32, pub inp: [u32; 3], pub msg: [u32; 4], pub cin: [u32; 3], pub ctrlg: [u32; 4], pub ssp: [u32; 4],
-    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub logits: u32, pub amax: u32, pub total: u32,
+    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub q1q: u32, pub q1r: u32, pub slogits: u32, pub samax: u32, pub logits: u32, pub amax: u32, pub total: u32,
 }
 const N_VEC: usize = 16;
 /// hidden-state vectors of the batch arena: at most 4 block states + the current one + 3 pinned + the one being written
@@ -322,9 +332,12 @@ impl Arena {
         let fin = take(E); let finc = take(E); let fout = take(E);
         let rlog = take(NEXP); let sel = take(2 * TOPK); let sel_log = take(64 * 16); let act = take(TOPK * FF);
         let part = take(NH * max_split * (HD + 2));
+        let q1q = take(NH * HD); let q1r = take(NH * NREL);
+        let slogits = take((MAX_SPEC + 1) * vocab_pad);
+        let samax = take((MAX_SPEC + 1) * 2 * 256);
         let logits = take(vocab_pad);
         let amax = take(2 * 256);
-        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, logits, amax, total: o }
+        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, q1q, q1r, slogits, samax, logits, amax, total: o }
     }
     pub fn vec(i: usize) -> u32 { (i * E) as u32 }
 }
@@ -345,12 +358,12 @@ impl VecAlloc {
 pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
-    w: Buf, pub pb: Buf, cs: Buf, pub toks: Buf, ctr: Buf,
+    w: Buf, w2: Buf, wsplit: usize, w2_map: *mut u8, pub pb: Buf, cs: Buf, pub toks: Buf, ctr: Buf,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
     /// layers every key. Both buffers are sized to the context and grow with it.
-    kv_swa: std::cell::RefCell<Buf>, kv_full: std::cell::RefCell<Buf>, swa_cap: std::cell::Cell<usize>, full_cap: std::cell::Cell<usize>,
+    kv_swa: std::cell::RefCell<Buf>, kv_full: std::cell::RefCell<Buf>, cs_hist: Buf, swa_cap: std::cell::Cell<usize>, full_cap: std::cell::Cell<usize>,
     /// per slot: (is sliding-window, index among the slots of its kind)
     slot_kind: Vec<(bool, usize)>,
     tier: Option<Tier>,
@@ -371,6 +384,8 @@ pub struct Engine {
     eps: f32, log_alpha: f32, log_floor: f32, situ_beta: f32, situ_lbeta: f32, wscale: f32, pub softcap: f32,
 }
 
+fn half_to_f32(h: u16) -> f32 { half::f16::from_bits(h).to_f32() }
+
 fn slot_of(pass: usize, ip: usize) -> usize {
     if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
 }
@@ -381,6 +396,10 @@ impl Engine {
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
+        if std::env::var("INK_MLOCK").is_ok() {
+            let r = unsafe { libc::mlock(g.map as *const libc::c_void, g.map_len) };
+            eprintln!("[inkling] mlock {} bytes -> {} ({})", g.map_len, r, std::io::Error::last_os_error());
+        }
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
         assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch}");
         let a = |k: &str| format!("inkling2_loop.{k}");
@@ -431,9 +450,9 @@ impl Engine {
                 dn: qw(&g, &n("ffn_down_exps.weight")),
             };
             assert!(layer.swa == (layer.attn_norm >= 0));
-            assert_eq!(layer.gu.ty, T_Q4_K);
-            assert!(layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0, "down type {}", type_name(layer.dn.ty));
-            for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wo, &layer.wrel, &layer.wsink] { assert_eq!(w.ty, T_Q4_K); }
+            assert!(layer.gu.ty == T_Q4_K || layer.gu.ty == T_Q2_0 || layer.gu.ty == T_Q2_K, "gate_up type {}", type_name(layer.gu.ty));
+            assert!(layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0 || layer.dn.ty == T_Q2_0, "down type {}", type_name(layer.dn.ty));
+            for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wo, &layer.wrel, &layer.wsink] { assert!(w.ty == T_Q4_K || w.ty == T_Q6_K, "dense type {}", type_name(w.ty)); }
             assert!(layer.wv.ty == T_Q4_K || layer.wv.ty == T_Q6_K);
             layers.push(layer);
         }
@@ -456,13 +475,50 @@ impl Engine {
         let output = qw(&g, "output.weight");
         assert_eq!(tok_embd.ty, T_Q4_K);
         assert_eq!(output.ty, T_Q6_K);
+        if std::env::var("INK_DBG_WEIGHTS").is_ok() {
+            unsafe {
+                let e = std::slice::from_raw_parts(g.map.add(tok_embd.off as usize), 16);
+                let o = std::slice::from_raw_parts(g.map.add(output.off as usize), 16);
+                eprintln!("dbg tok_embd off {} bytes {:?}", tok_embd.off, e);
+                eprintln!("dbg output off {} bytes {:?}", output.off, o);
+            }
+        }
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
-        let src = format!("{}{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("bench_kernels.metal"));
+        // Metal's maxBufferLength on this class of Mac is ~8.9 GiB, below the model file, so split the
+        // zero-copy mapping into two buffers and select with WSPLIT in the kernels.
+        // Metal needs a PAGE-ALIGNED pointer for newBufferWithBytesNoCopy; a tensor-boundary split
+        // is 32-byte aligned and silently maps the second buffer as zeros. Split on a 16 KiB page
+        // boundary, and overlap the first buffer by 64 KiB so any row that crosses the boundary is
+        // fully readable from W1 (wptr sends the row start to one buffer only).
+        const W_MAX: usize = 9_400_000_000;
+        const PG: usize = 16384;
+        const OVERLAP: usize = 65536;
+        let mut wsplit = (g.map_len / 2) / PG * PG;
+        if wsplit + OVERLAP > W_MAX || g.map_len - wsplit > W_MAX {
+            wsplit = (W_MAX - OVERLAP) / PG * PG;
+        }
+        let mut nosplit = g.map_len <= W_MAX || std::env::var("INK_NOSPLIT").is_ok();
+        if g.map_len <= W_MAX { wsplit = g.map_len; }
+        if std::env::var("INK_NOSPLIT").is_ok() { wsplit = g.map_len; nosplit = true; }
+        assert!(wsplit % PG == 0, "weight split is not page aligned");
+        assert!(nosplit || (wsplit + OVERLAP <= W_MAX && g.map_len - wsplit <= W_MAX), "no safe weight split point");
+        let src = format!("#define WSPLIT {}ULL\n{}{}\n{}\n{}", wsplit, if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("bench_kernels.metal"));
         let kvb = if kv8 { 1 } else { 2 };
         let gpu = Gpu::new(&src, KERNELS);
-        let w = gpu.buffer_nocopy(g.map, g.map_len);
+        let w = if std::env::var("INK_COPY_WEIGHTS").is_ok() {
+            let b = gpu.buffer(g.map_len);
+            unsafe { std::ptr::copy_nonoverlapping(g.map, b.contents().as_ptr() as *mut u8, g.map_len); }
+            eprintln!("[inkling] copied {:.1} GiB of weights into a resident Metal buffer", g.map_len as f64 / (1u64 << 30) as f64);
+            b
+        } else if nosplit { gpu.buffer_nocopy(g.map, g.map_len.min(W_MAX)) } else { gpu.buffer_nocopy(g.map, wsplit + OVERLAP) };
+        let mut w2_map = std::ptr::null_mut();
+        let w2 = if !nosplit && g.map_len > wsplit {
+            let p2 = g.map_at(wsplit, g.map_len - wsplit);
+            w2_map = p2;
+            gpu.buffer_nocopy(p2, g.map_len - wsplit)
+        } else { gpu.buffer(16) };
         pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));   // k_attn_h reads up to 95 rows past a relative-bias table
         let pbuf = gpu.buffer_with(&pb.data);
 
@@ -486,6 +542,7 @@ impl Engine {
         let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
         let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
+        let cs_hist = gpu.buffer(N_SLOT * (MAX_SPEC + 1) * NCH * 3 * 4);
         let toks = gpu.buffer((max_ctx + 8) * 4);
         let ctr = gpu.buffer(4096 * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
@@ -511,8 +568,8 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
-            g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            g, gpu, w, w2, wsplit, w2_map, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), cs, cs_hist, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
@@ -529,7 +586,18 @@ impl Engine {
             eprintln!("[inkling] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
             eng.hgemm = false;
         }
-        if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
+        if !eng.hgemm { eng.sep_topk = true; }
+        if std::env::var("INK_FORCE_HGEMM").is_ok() { eng.hgemm = true; eprintln!("[inkling] hgemm forced on"); }
+        if std::env::var("INK_NO_WARM").is_err() {
+            if eng.wsplit < eng.g.map_len {
+                match std::env::var("INK_WARM_MODE").unwrap_or_default().as_str() {
+                    "w0" => eng.warm_buf(0),
+                    "w2" => eng.warm_buf(1),
+                    "all" => { eng.warm_buf(0); eng.warm_buf(1); }
+                    _ => eprintln!("[inkling] split weights: skipping full pre-warm (paged experts)"),
+                }
+            } else { eng.warm(); }
+        }
         eng
     }
 
@@ -654,7 +722,7 @@ impl Engine {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         ((if kind == 0 { i * EXT + p % EXT } else { n_swa * EXT + i * self.max_ctx + p }) * REC) as u64
     }
-    fn split_target() -> usize { std::env::var("INK_SPLITS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize) }
+    fn split_target() -> usize { std::env::var("INK_SPLITS").ok().and_then(|v| v.parse().ok()).unwrap_or(128usize) }
     /// keys per split of a decode attention over `nk` keys (the same division with and without the disk tier, so both sum
     /// the same keys in the same order)
     fn split_kps(nk: usize) -> usize { KPS_CHUNK * nk.div_ceil(KPS_CHUNK * Self::split_target()).max(nk.div_ceil(KPS_CHUNK * MAX_SPLIT)) }
@@ -1145,6 +1213,12 @@ impl Engine {
     pub fn reset(&self) {
         self.tier_reset();
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
+        // atomic completion counters must start at zero, or k_attn's last_tg never fires
+        unsafe { std::ptr::write_bytes(self.ctr.contents().as_ptr() as *mut u8, 0, self.ctr.length()); }
+        // a fresh session must not let attention read stale/NaN K/V (Metal buffers start undefined)
+        for b in [&self.kv_swa, &self.kv_full] {
+            unsafe { std::ptr::write_bytes(b.borrow().contents().as_ptr() as *mut u8, 0, b.borrow().length()); }
+        }
     }
 
     pub fn set_tokens(&self, start: usize, toks: &[u32]) {
@@ -1212,7 +1286,337 @@ impl Engine {
         }
         true
     }
+    pub fn probe_kv(&self) {
+        self.reset();
+        self.set_tokens(0, &[371]);
+        self.ensure_batch(1);
+        self.reserve(1024, false);
+        let cb = self.gpu.cmd();
+        self.encode_step(&cb, 0, true, false);
+        cb.commit(); cb.waitUntilCompleted();
+        let (kb, vb, cap) = self.kv_slot(0);
+        let swa = self.kv_swa.borrow();
+        let p = swa.contents().as_ptr() as *const u16;
+        let k: Vec<u16> = (0..8).map(|i| unsafe { *p.add(kb as usize + i) }).collect();
+        let v: Vec<u16> = (0..8).map(|i| unsafe { *p.add(vb as usize + i) }).collect();
+        eprintln!("kv slot0 cap {cap} kb {kb} vb {vb} K {:?} V {:?}", k, v);
+        eprintln!("ar.k {:?} ar.v {:?}", self.arena(self.ar.k, 8), self.arena(self.ar.v, 8));
+        // second decode step
+        self.set_tokens(1, &[151451]);
+        let cb = self.gpu.cmd();
+        self.encode_step(&cb, 1, true, false);
+        cb.commit(); cb.waitUntilCompleted();
+        eprintln!("pos1 q {:?} k {:?} v {:?}", self.arena(self.ar.q, 8), self.arena(self.ar.k, 8), self.arena(self.ar.v, 8));
+        eprintln!("pos1 rel {:?} sink {:?} gate {:?}", self.arena(self.ar.rel, 8), self.arena(self.ar.sink, 8), self.arena(self.ar.gate, 8));
+        eprintln!("pos1 attn_g {:?} rlog {:?} sel {:?}", self.arena(self.ar.attn_g, 8), self.arena(self.ar.rlog, 8), self.arena(self.ar.sel, 16));
+        eprintln!("pos1 fout {:?} logits {:?}", self.arena(self.ar.fout, 8), self.arena(self.ar.logits, 8));
+        {
+            let swa = self.kv_swa.borrow();
+            let p = swa.contents().as_ptr() as *const u16;
+            let k1: Vec<u16> = (0..4).map(|i| unsafe { *p.add(kb as usize + 128 + i) }).collect();
+            eprintln!("kv idx1 K {:?}", k1);
+        }
+        self.set_tokens(2, &[149879]);
+        let cb = self.gpu.cmd();
+        self.encode_step(&cb, 2, true, false);
+        cb.commit(); cb.waitUntilCompleted();
+        eprintln!("pos2 attn_g {:?} fout {:?} logits {:?}", self.arena(self.ar.attn_g, 8), self.arena(self.ar.fout, 8), self.arena(self.ar.logits, 8));
+    }
+
+    pub fn probe_mv(&self) {
+        let ar = self.ar;
+        let x = ar.inp[0];
+        unsafe {
+            let f = self.act.borrow().contents().as_ptr() as *mut f32;
+            for i in 0..2304 { *f.add(x as usize + i) = ((i % 17) as f32 - 8.0) * 0.03125; }
+        }
+        let cb = self.gpu.cmd(); let e = Enc::new(&cb); self.bind(&e);
+        for (name, w, o_mv, o_gm) in [("wq", &self.layers[0].wq, ar.q, ar.gate), ("wo", &self.layers[0].wo, ar.q, ar.gate)] {
+            self.mv(&e, C_QKV, &[Self::seg(w, x, o_mv)]);
+            self.gemm(&e, C_OMIX, &[Self::gseg(w, x, o_gm)], 1);
+            e.barrier();
+            let _ = name;
+        }
+        e.end(); cb.commit(); cb.waitUntilCompleted();
+        // wo is K=3072: x must be that long; rerun the compare properly below
+        for (name, w, o_mv, o_gm) in [("wq", &self.layers[0].wq, ar.q, ar.gate), ("wo", &self.layers[0].wo, ar.q, ar.gate)] {
+            let k = w.k as usize;
+            unsafe {
+                let f = self.act.borrow().contents().as_ptr() as *mut f32;
+                for i in 0..k { *f.add(x as usize + i) = ((i % 17) as f32 - 8.0) * 0.03125; }
+                for i in 0..w.rows as usize { *f.add(o_mv as usize + i) = 0.0; *f.add(o_gm as usize + i) = 0.0; }
+            }
+            let cb = self.gpu.cmd(); let e = Enc::new(&cb); self.bind(&e);
+            self.mv(&e, C_QKV, &[Self::seg(w, x, o_mv)]);
+            self.gemm(&e, C_OMIX, &[Self::gseg(w, x, o_gm)], 1);
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            let a = self.arena(o_mv, 8); let b = self.arena(o_gm, 8);
+            eprintln!("mv vs gemm {name}: mv {:?} gemm {:?} match {}", a, b, a == b);
+        }
+    }
+
+    pub fn probe_moe(&self) {
+        let l = &self.layers[0];
+        let ar = self.ar;
+        unsafe {
+            let a = self.act.borrow().contents().as_ptr() as *mut u32;
+            let f = a as *mut f32;
+            for k in 0..8 { *f.add(ar.sel as usize + k) = 7.0; *f.add(ar.sel as usize + 8 + k) = 0.125; }
+            for i in 0..2304 { *f.add(Arena::vec(1) as usize + i) = 1.0; }
+        }
+        let ma = MoeArgs {
+            sel_off: ar.sel, x_off: Arena::vec(1), act_off: ar.act, out_off: Arena::vec(2), res_off: -1,
+            gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes, gu_type: l.gu.ty,
+            wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
+            dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes, dn_type: l.dn.ty,
+            cs_off: 0, convw_off: l.ffn_post_conv, ..Default::default()
+        };
+        let cb = self.gpu.cmd(); let e = Enc::new(&cb); self.bind(&e);
+        e.pso(&self.gpu.pso("k_moe_gu")); e.bytes(&ma, 5); e.dispatch((FF / 4, TOPK, 1), 128);
+        e.end(); cb.commit(); cb.waitUntilCompleted();
+        let act = self.arena(ar.act, 8);
+        // CPU: Q2_K rows 0 and FF, x=1, SiTU
+        let mut cpu = 0f32;
+        unsafe {
+            let p = self.g.map.add(l.gu.off as usize + 7 * l.gu.expert_bytes as usize);
+            let mut g = 0f32; let mut u = 0f32;
+            for (row, acc) in [(0usize, &mut g), (FF, &mut u)] {
+                let rp = p.add(row * l.gu.row_bytes as usize);
+                for blk in 0..2304 / 256 {
+                    let bp = rp.add(blk * 84);
+                    let d = half_to_f32(*(bp.add(80) as *const u16));
+                    let dm = half_to_f32(*(bp.add(82) as *const u16));
+                    for is in 0..16 {
+                        let sc = *bp.add(is); let dl = d * (sc & 0xF) as f32; let ml = dm * (sc >> 4) as f32;
+                        let hb = is / 8; let group = is % 8; let j = group / 2; let which = group % 2;
+                        let qp = bp.add(16 + hb * 32 + which * 16);
+                        for k in 0..16 { *acc += dl * ((qp.add(k).read() >> (2 * j)) & 3) as f32 - ml; }
+                    }
+                }
+            }
+            cpu = self.situ_beta * (g / self.situ_beta).tanh() * (1.0 / (1.0 + (-g).exp())) * (self.situ_lbeta * (u / self.situ_lbeta).tanh());
+        }
+        eprintln!("moe gu expert7: gpu {:?} cpu {cpu}", act);
+    }
+
+    pub fn probe_down(&self) {
+        let l = &self.layers[0];
+        let expert = 7usize;
+        let row_off = l.dn.off + (expert as u64) * l.dn.expert_bytes;
+        let x_off = self.ar.inp[0]; let out_off = self.ar.fout;
+        unsafe {
+            let f = self.act.borrow().contents().as_ptr() as *mut f32;
+            for i in 0..1152 { *f.add(x_off as usize + i) = 1.0; }
+            *f.add(out_off as usize) = 0.0;
+        }
+        let cb = self.gpu.cmd(); let e = Enc::new(&cb); self.bind(&e);
+        e.pso(&self.gpu.pso("k_down_probe"));
+        let args = [row_off as u32, (row_off >> 32) as u32, l.dn.row_bytes, l.dn.ty, x_off, out_off, 0, 0];
+        e.bytes(&args, 5); e.dispatch((1, 1, 1), 32);
+        e.end(); cb.commit(); cb.waitUntilCompleted();
+        let gpu = unsafe { *(self.act.borrow().contents().as_ptr() as *const f32).add(out_off as usize) };
+        // CPU: first 32 weights of the same Q2_0 row
+        let mut cpu = 0f32;
+        unsafe {
+            let p = self.g.map.add(row_off as usize);
+            let bp = p;
+            let d = half_to_f32(*(bp as *const u16));
+            for j in 0..8 { let q = *bp.add(2 + j); for t in 0..4 { cpu += d * ((((q >> (2 * t)) & 3) as i32 - 1) as f32); } }
+        }
+        eprintln!("down q2_0 expert{expert}: gpu {gpu} cpu {cpu} diff {}", gpu - cpu);
+    }
+
+    pub fn probe_embed(&self, tok: u32) {
+        self.set_tokens(0, &[tok]);
+        let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
+                             norm_off: self.tok_norm, out0: Arena::vec(0), out1: Arena::vec(0), tok_index: 0, eps: self.eps };
+        let cb = self.gpu.cmd(); let e = Enc::new(&cb); self.bind(&e);
+        e.pso(&self.gpu.pso("k_embed")); e.bytes(&ea, 5); e.dispatch((1, 1, 1), 256);
+        e.end(); cb.commit(); cb.waitUntilCompleted();
+        let v = self.arena(Arena::vec(0), 8);
+        eprintln!("embed tok {tok}: {:?}", v);
+    }
+
+    pub fn probe_dot(&self) {
+        let cases: [(&str, u64, usize, u32); 2] = [
+            ("gu0 q2k", self.layers[0].gu.off, 2304, 10),
+            ("dn0 q2_0", self.layers[0].dn.off, 1152, 42),
+        ];
+        for (name, row_off, k, ty) in cases {
+            let x_off = self.ar.inp[0];
+            let out_off = self.ar.fout;
+            unsafe {
+                let a = self.act.borrow().contents().as_ptr() as *mut f32;
+                for i in 0..k { *a.add(x_off as usize + i) = 1.0; *a.add(out_off as usize + i) = 0.0; }
+            }
+            let cb = self.gpu.cmd(); let e = Enc::new(&cb); self.bind(&e);
+            e.pso(&self.gpu.pso("k_dot_probe"));
+            let args = [row_off as u32, (row_off >> 32) as u32, k as u32, x_off, out_off, ty, 0, 0];
+            e.bytes(&args, 5);
+            e.dispatch((1, 1, 1), 32);
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            let gpu = unsafe { *(self.act.borrow().contents().as_ptr() as *const f32).add(out_off as usize) };
+            let mut cpu = 0f32;
+            unsafe {
+                let p = self.g.map.add(row_off as usize);
+                if ty == 10 {
+                    for blk in 0..k / 256 {
+                        let bp = p.add(blk * 84);
+                        let d = half_to_f32(*(bp.add(80) as *const u16));
+                        let dm = half_to_f32(*(bp.add(82) as *const u16));
+                        for is in 0..16 {
+                            let sc = *bp.add(is);
+                            let dl = d * (sc & 0xF) as f32; let ml = dm * (sc >> 4) as f32;
+                            let hb = is / 8; let group = is % 8; let j = group / 2; let which = group % 2;
+                            let qp = bp.add(16 + hb * 32 + which * 16);
+                            for l in 0..16 { cpu += dl * (((qp.add(l).read() >> (2 * j)) & 3) as f32) - ml; }
+                        }
+                    }
+                } else if ty == 12 {
+                    for blk in 0..k / 256 {
+                        let bp = p.add(blk * 144);
+                        let d = half_to_f32(*(bp as *const u16));
+                        let dm = half_to_f32(*(bp.add(2) as *const u16));
+                        for is in 0..8 {
+                            let sc = *bp.add(4 + is);
+                            let dl = d * (sc & 0x3F) as f32; let ml = dm * ((sc >> 4) | (((*(bp.add(4 + is + 4)) >> 6) & 3) << 4)) as f32;
+                            // this is only a rough probe for Q4_K; skip exact scale packing
+                            let _ = (dl, ml);
+                        }
+                    }
+                } else {
+                    for blk in 0..k / 64 {
+                        let bp = p.add(blk * 18);
+                        let d = half_to_f32(*(bp as *const u16));
+                        for j in 0..16 { let q = *bp.add(2 + j); for t in 0..4 { cpu += d * ((((q >> (2 * t)) & 3) as i32 - 1) as f32); } }
+                    }
+                }
+            }
+            eprintln!("{name}: gpu {gpu} cpu {cpu} diff {}", gpu - cpu);
+        }
+        // router: BF16 in PB, x = ones
+        {
+            let k = 2304usize;
+            let off = self.layers[0].router;
+            let x_off = self.ar.inp[0]; let out_off = self.ar.fout;
+            unsafe {
+                let f = self.act.borrow().contents().as_ptr() as *mut f32;
+                for i in 0..k { *f.add(x_off as usize + i) = 1.0; }
+                *f.add(out_off as usize) = 0.0;
+            }
+            let cb = self.gpu.cmd(); let e = Enc::new(&cb); self.bind(&e);
+            e.pso(&self.gpu.pso("k_dot_probe"));
+            let args = [off, 0, k as u32, x_off, out_off, 30, 0, 0];
+            e.bytes(&args, 5); e.dispatch((1, 1, 1), 32);
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            let gpu = unsafe { *(self.act.borrow().contents().as_ptr() as *const f32).add(out_off as usize) };
+            let mut cpu = 0f32;
+            unsafe {
+                let p = self.pb.contents().as_ptr() as *const u8;
+                for i in 0..k {
+                    let u = *(p.add(off as usize + 2 * i) as *const u16);
+                    cpu += f32::from_bits((u as u32) << 16);
+                }
+            }
+            eprintln!("router bf16: gpu {gpu} cpu {cpu} diff {}", gpu - cpu);
+        }
+    }
+
+    pub fn probe_demo(&self) {
+        eprintln!("split {} (mod 16384 = {}), W1 len {}, W2 len {}", self.wsplit, self.wsplit % 16384, self.w.length(), self.w2.length());
+        if std::env::var("INK_W2_COPY_TEST").is_ok() && !self.w2_map.is_null() {
+            use std::io::Write;
+            let len = self.g.map_len - self.wsplit;
+            let path = "/tmp/inkling-w2.bin";
+            if std::fs::metadata(path).map(|m| m.len() as usize != len).unwrap_or(true) {
+                let data = unsafe { std::slice::from_raw_parts(self.g.map.add(self.wsplit), len) };
+                let mut f = std::fs::File::create(path).unwrap();
+                f.write_all(data).unwrap();
+                eprintln!("wrote copy {path} ({len} bytes)");
+            }
+            let f = std::fs::File::open(path).unwrap();
+            use std::os::unix::io::AsRawFd;
+            let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0) };
+            assert!(p != libc::MAP_FAILED);
+            let b = self.gpu.buffer_nocopy(p as *mut u8, len);
+            let rel = (self.layers[23].gu.off as usize) - self.wsplit;
+            let out = self.gpu.buffer(32);
+            let cb = self.gpu.cmd(); let e = Enc::new(&cb);
+            e.pso(&self.gpu.pso("k_probe2"));
+            let args: [u32; 4] = [rel as u32, 0, 0, 0];
+            e.bytes(&args, 5); e.buf(&out, 0, 8); e.buf(&out, 0, 2);
+            e.dispatch((8, 1, 1), 32);
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            let gpu = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const u32, 8) }.to_vec();
+            let cpu = unsafe { std::slice::from_raw_parts(self.g.map.add(self.layers[23].gu.off as usize) as *const u32, 8) }.to_vec();
+            eprintln!("copy-buffer probe rel {rel}: gpu {gpu:?} cpu {cpu:?} match {}", gpu == cpu);
+        }
+        if !self.w2_map.is_null() {
+            let rel = (self.layers[23].gu.off as usize).saturating_sub(self.wsplit);
+            if rel + 16 <= self.g.map_len - self.wsplit {
+                let a = unsafe { std::slice::from_raw_parts(self.w2_map.add(rel), 16) };
+                let b = unsafe { std::slice::from_raw_parts(self.g.map.add(self.layers[23].gu.off as usize), 16) };
+                eprintln!("cpu second-mmap at rel {rel}: {:?} vs base-map {:?} match {}", a, b, a == b);
+            }
+        }
+        if std::env::var("INK_PREFAULT").is_ok() {
+            let len = self.g.map_len - self.wsplit;
+            let mut sum = 0u64;
+            unsafe {
+                let p = self.g.map.add(self.wsplit);
+                let mut i = 0;
+                while i < len { sum = sum.wrapping_add(*p.add(i) as u64); i += 4096; }
+            }
+            // read every page once so the page cache holds the second half
+        }
+        {
+            let n = 8usize;
+            let out = self.gpu.buffer(n * 4);
+            let cb = self.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.bind(&e);
+            e.pso(&self.gpu.pso("k_probe2"));
+            let rel = (self.layers[23].gu.off - self.wsplit as u64) as u32;
+            let args: [u32; 4] = [rel, 0, 0, 0];
+            e.bytes(&args, 5);
+            e.buf(&out, 0, 2);
+            e.dispatch((n, 1, 1), 32);
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            let gpu = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const u32, n) }.to_vec();
+            let cpu = unsafe { std::slice::from_raw_parts(self.g.map.add(self.layers[23].gu.off as usize) as *const u32, n) }.to_vec();
+            eprintln!("probe W2+{} (file {}): gpu {gpu:?} cpu {cpu:?} match {}", rel, self.layers[23].gu.off, gpu == cpu);
+        }
+        for (name, off) in [("tok_embd", self.tok_embd.off), ("output", self.output.off),
+                            ("gu0", self.layers[0].gu.off), ("gu5", self.layers[5].gu.off), ("gu10", self.layers[10].gu.off),
+                            ("gu15", self.layers[15].gu.off), ("gu20", self.layers[20].gu.off), ("gu23", self.layers[23].gu.off)] {
+            let n = 8usize;
+            let out = self.gpu.buffer(n * 4);
+            let cb = self.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.bind(&e);
+            e.pso(&self.gpu.pso("k_probe"));
+            let args: [u32; 4] = [off as u32, (off >> 32) as u32, n as u32, 0];
+            e.bytes(&args, 5);
+            e.buf(&out, 0, 2);
+            e.dispatch((n, 1, 1), 32);
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            let gpu = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const u32, n) }.to_vec();
+            let cpu = unsafe { std::slice::from_raw_parts(self.g.map.add(off as usize) as *const u32, n) }.to_vec();
+            eprintln!("probe {name} off {off}: gpu {gpu:?} cpu {cpu:?} match {}", gpu == cpu);
+        }
+    }
+
     pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
+    pub fn restore_cs(&self, row: usize) {
+        assert!(row <= MAX_SPEC);
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        let a = CsRollArgs { row: row as u32, rows: (MAX_SPEC + 1) as u32, nch: NCH as u32, nslots: N_SLOT as u32 };
+        self.go(&e, C_KVPREP, "k_cs_restore", &a, (N_SLOT, 1, 1), 256);
+        e.end(); cb.commit(); cb.waitUntilCompleted();
+    }
+
     pub fn logits(&self) -> &[f32] {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
     }
@@ -1316,6 +1720,28 @@ impl Engine {
         eprintln!("[inkling] warmed {:.1} GiB of weights in {:.0?}", self.g.file_len as f64 / (1u64 << 30) as f64, t0.elapsed());
     }
 
+    /// touch one weight buffer (for diagnostics: W0 or the split W2)
+    pub fn warm_buf(&self, which: usize) {
+        #[repr(C)] #[derive(Clone, Copy)]
+        struct TouchArgs { lo: u32, hi: u32, n16: u32, pad: u32 }
+        let (buf, len) = if which == 0 { (&self.w, self.w.length()) } else { (&self.w2, self.g.map_len - self.wsplit) };
+        let t0 = std::time::Instant::now();
+        let chunk = 1usize << 30;
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&self.gpu.pso("k_touch"));
+        e.buf(buf, 0, 0); e.buf(&self.act.borrow(), 0, 2);
+        let mut off = 0usize;
+        while off < len {
+            let n = chunk.min(len - off) / 16;
+            let ta = TouchArgs { lo: off as u32, hi: (off >> 32) as u32, n16: n as u32, pad: 0 };
+            e.bytes(&ta, 5); e.dispatch((4096, 1, 1), 256);
+            off += chunk;
+        }
+        e.end(); cb.commit(); cb.waitUntilCompleted();
+        eprintln!("[inkling] warmed W{} ({:.1} GiB) in {:.0?}", which, len as f64 / (1u64 << 30) as f64, t0.elapsed());
+    }
+
     /// raw GPU read bandwidth over the mapped weights
     pub fn bw_weights(&self) {
         #[repr(C)] #[derive(Clone, Copy)]
@@ -1353,7 +1779,7 @@ impl Engine {
                         *a.add(sel as usize + TOPK + k) = 0.125; } }
                     let ld = &self.layers[l];
                     let ma = MoeArgs { sel_off: sel, x_off: Arena::vec(1), act_off: ar.act, out_off: Arena::vec(2), res_off: Arena::vec(3) as i32,
-                        gu_lo: ld.gu.off as u32, gu_hi: (ld.gu.off >> 32) as u32, gu_expert_bytes: ld.gu.expert_bytes as u32, gu_row_bytes: ld.gu.row_bytes,
+                        gu_lo: ld.gu.off as u32, gu_hi: (ld.gu.off >> 32) as u32, gu_expert_bytes: ld.gu.expert_bytes as u32, gu_row_bytes: ld.gu.row_bytes, gu_type: ld.gu.ty,
                         dn_lo: ld.dn.off as u32, dn_hi: (ld.dn.off >> 32) as u32, dn_expert_bytes: ld.dn.expert_bytes as u32, dn_row_bytes: ld.dn.row_bytes,
                         dn_type: ld.dn.ty, beta: 4.0, lbeta: 25.0, cs_off: 0, convw_off: ld.ffn_post_conv, ..Default::default() };
                     e.pso(&self.gpu.pso(which));
@@ -1541,12 +1967,12 @@ impl Engine {
     }
 
     fn bind(&self, e: &Enc) {
-        e.buf(&self.w, 0, 0); e.buf(&self.pb, 0, 1); e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs, 0, 4); e.buf(&self.toks, 0, 6);
-        e.buf(&self.ctr, 0, 7);
+        e.buf(&self.w, 0, 0); e.buf(&self.w2, 0, 8); e.buf(&self.pb, 0, 1); e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs, 0, 4); e.buf(&self.toks, 0, 6);
+        e.buf(&self.ctr, 0, 7); e.buf(&self.cs_hist, 0, 9);
     }
 
     fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {
-        debug_assert!(w.ty == T_Q4_K || w.ty == T_Q6_K);
+        debug_assert!(w.ty == T_Q4_K || w.ty == T_Q6_K || w.ty == T_Q2_0 || w.ty == T_Q2_K);
         Seg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
               in_off, in2_off: -1, norm_off: -1, ss_off: -1, ss_n: 0, out_off, ..Default::default() }
     }
@@ -1575,7 +2001,7 @@ impl Engine {
     fn mix(&self, e: &Enc, cls: u32, jobs: &[MixJob]) { self.mix_t(e, cls, jobs, 1); }
     fn mix_t(&self, e: &Enc, cls: u32, jobs: &[MixJob], t: usize) {
         if self.skip.get() & (1 << cls) != 0 { return; }
-        if t > 1 && std::env::var("INK_OLD_MIXB").is_err() {
+        if (t > 1 || std::env::var("INK_MIXB").is_ok()) && std::env::var("INK_OLD_MIXB").is_err() {
             // independent jobs run concurrently (no barrier between them)
             for j in jobs {
                 let j = MixJob { ntok: t as u32, ..*j };
@@ -1611,14 +2037,25 @@ impl Engine {
     /// with the RMSNorm fused into the last threadgroup of each controller
     fn ctrl_dec(&self, e: &Enc, jobs: &[CtrlJob]) {
         let ar = self.ar;
-        let segs: Vec<Seg> = jobs.iter().map(|j| {
+        let down: Vec<Seg> = jobs.iter().map(|j| {
             let c = ar.ctrlg.iter().position(|&o| o == j.out_off).unwrap();
             Self::seg_pb(j.d_off, 64, (2 * E) as u32, ar.cat[c], j.out_off)
         }).collect();
-        self.mv(e, C_CTRLD, &segs);
-        let mut a = CtrlArgs { n_c: jobs.len() as u32, ..Default::default() };
-        for (i, j) in jobs.iter().enumerate() { a.job[i] = *j; }
-        self.go(e, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
+        self.mv(e, C_CTRLD, &down);
+        let mut gf: Vec<Seg> = Vec::with_capacity(2 * jobs.len());
+        for j in jobs {
+            let c = ar.ctrlg.iter().position(|&o| o == j.out_off).unwrap();
+            gf.push(Self::seg_pb(j.gain_off, E as u32, 64, j.out_off, ar.cat[c]));
+            gf.push(Self::seg_pb(j.forget_off, E as u32, 64, j.out_off, ar.cat[c] + E as u32));
+        }
+        self.mv(e, C_CTRLA, &gf);
+        let mut a = CtrlBArgs { n: jobs.len() as u32, ..Default::default() };
+        for (i, j) in jobs.iter().enumerate() {
+            let c = ar.ctrlg.iter().position(|&o| o == j.out_off).unwrap();
+            a.job[i] = CtrlBJob { u_off: j.u_off, m_off: j.m_off, g_off: ar.cat[c], f_off: ar.cat[c] + E as u32,
+                                  out_off: j.res_out, norm_w: j.norm_w as u32, h_off: -1, nof32: 0 };
+        }
+        self.go(e, C_CTRLN, "k_ctrl_apply_b", &a, (1, jobs.len(), 1), 256);
     }
 
     /// Encode one full decode step for token at `pos` (input token read from toks[pos]).
@@ -1633,21 +2070,40 @@ impl Engine {
     fn encode_step_cx(&self, cx: &mut Cx, pos: usize, logits: bool, argmax: bool) {
         let e = &cx.e;
         self.bind(e);
+        if std::env::var("INK_ZERO_ACT").is_ok() {
+            unsafe { std::ptr::write_bytes(self.act.borrow().contents().as_ptr() as *mut u8, 0, self.act.borrow().length()); }
+        }
         let ar = self.ar;
+        if std::env::var("INK_FIX_SEL").is_ok() {
+            unsafe {
+                let f = self.act.borrow().contents().as_ptr() as *mut f32;
+                for l in 0..48 {
+                    for k in 0..8 { *f.add(ar.sel_log as usize + l * 16 + k) = k as f32; *f.add(ar.sel_log as usize + l * 16 + 8 + k) = 0.125; }
+                }
+            }
+        }
         // embedding -> vec 0 (x0)
         let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
                              norm_off: self.tok_norm, out0: Arena::vec(0), out1: Arena::vec(0), tok_index: pos as u32, eps: self.eps };
         self.go(e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
 
+        if std::env::var("INK_DBG_L").is_ok() { eprintln!("dbg embed vec0 {:?}", self.arena(Arena::vec(0), 8)); }
         self.done.set(0);
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in 0..LOOP_START {
+            cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+            if std::env::var("INK_DBG_L").is_ok() && (ip == 0 || ip == 5) {
+                let v = self.arena(Arena::vec(cur), 8);
+                eprintln!("dbg layer {ip} out {:?}", v);
+            }
+        }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        let npass: usize = std::env::var("INK_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(N_PASS).clamp(1, N_PASS);
+        for pass in 0..npass {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
@@ -1708,7 +2164,10 @@ impl Engine {
             xin = ar.cin;
         } else {
             let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
-            self.mix(e, C_MIXA, &[self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &nn)]);
+            let qsel = l.attn_res_query;
+            let offs: Vec<u32> = st.iter().map(|&v| Arena::vec(v)).collect();
+            let ja = self.mix_job_off(&offs, qsel, nq, &ar.inp[..nq as usize], &nn, E as u32);
+            self.mix_t(e, C_MIXA, &[ja], 1);
             xin = if l.swa { [ar.inp[0]; 3] } else { [ar.inp[0], ar.inp[1], ar.inp[2]] };
         }
         // ---- fused projections (one dispatch)
@@ -1726,8 +2185,41 @@ impl Engine {
             kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip, relbias_w: l.rel_bias, tau,
             ctr: 0, gate_off: ar.gate, out_off: ar.attn_g, gstr: kcap * HD as u32, istr: HD as u32, ..Default::default()
         };
-        let nsplit;
-        if self.tier_on() {
+        let mut nsplit = 0usize;
+        let mut q1_dec = false;
+        if (std::env::var("INK_QATTN_DEC").is_ok() || !self.hgemm) && std::env::var("INK_NO_QATTN_DEC").is_err() && !self.tier_on() && self.prune.borrow().is_none() {
+            // single-query flash attention over the persistent ring, fed by the decode K/V prep
+            self.bind_kv(e, l.swa);
+            let cap = kcap;
+            let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
+            let kpos0 = if l.swa { ((pos / cap.max(1) as usize) * cap.max(1) as usize) as i32 } else { 0 };
+            let kp = KvPrepArgs {
+                t: 1, p0: pos as u32, ring: l.swa as u32, cap, k_base: kb, v_base: vb, cs_off: cs_slot,
+                q_off: ar.q, k_off: ar.k, v_off: ar.v, r_off: ar.rel, kdyn_off: if l.swa { -1 } else { ar.kdyn as i32 },
+                vdyn_off: if l.swa { -1 } else { ar.vdyn as i32 }, qp_off: ar.q1q, rp_off: ar.q1r, qhalf: 0,
+                kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip,
+                log_alpha: self.log_alpha, log_floor: self.log_floor, is_full: (!l.swa) as u32, kpos0,
+            };
+            self.go(e, C_KVPREP, "k_kvprep_b", &kp, (1, NKV, 1), 128);
+            let su = StateArgs { x_off: ar.k, ldx: (NKV * HD) as u32, cs_off: cs_slot, nch: (NKV * HD) as u32, t: 1, hist_off: 0, hist_stride: 0, pad: 0 };
+            self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
+            let su = StateArgs { x_off: ar.v, ldx: (NKV * HD) as u32, cs_off: cs_slot + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: 1, hist_off: 0, hist_stride: 0, pad: 0 };
+            self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
+            let kps = Self::split_kps(nkeys);
+            nsplit = nkeys.div_ceil(kps);
+            let qa = QAttnArgs {
+                pos: pos as u32, nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32,
+                cap, k_base: kb, v_base: vb, qp_off: ar.q1q, rp_off: ar.q1r, sink_off: ar.sink, part_off: ar.part,
+                relbias_w: l.rel_bias, kps: kps as u32, nsplit: nsplit as u32, sp0: 0, kpos0: 0, ..Default::default()
+            };
+            self.go(e, C_ATTN, "k_attn_q1", &qa, (nsplit, NKV, 1), 128);
+            let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g, sink_off: ar.sink };
+            self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
+            q1_dec = true;
+        }
+        if q1_dec {
+            // done above
+        } else if self.tier_on() {
             // disk tier: the keys older than the hot ring come from the file (staged in chunks, each its own dispatch writing
             // its share of the split partials); the hot ring is one more dispatch and also stores this token's K/V
             let t = self.tier.as_ref().unwrap();
@@ -1778,8 +2270,8 @@ impl Engine {
             self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
         }
         let e = &cx.e;
-        if self.sep_comb || self.tier_on() || self.prune.borrow().is_some() {
-            let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g };
+        if !q1_dec && (self.sep_comb || self.tier_on() || self.prune.borrow().is_some()) {
+            let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g, sink_off: ar.sink };
             self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
         }
         // ---- output projection + post-conv (+ residual unless this layer starts a new block)
@@ -1815,7 +2307,7 @@ impl Engine {
         let ma = MoeArgs {
             logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, x_off,
             norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
-            gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
+            gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes, gu_type: l.gu.ty,
             act_off: ar.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
             dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
             dn_type: l.dn.ty, out_off: Arena::vec(out), res_off: Arena::vec(mid) as i32, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
@@ -1825,11 +2317,21 @@ impl Engine {
         self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
         self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
         self.last_out.set(out); self.last_mid.set(mid);
+
         out
     }
 
     // ======================================================================== batched prefill
     fn gemm(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
+        if t == 1 && (std::env::var("INK_MV_G1").is_ok() || !self.hgemm) && segs.iter().all(|g| g.in2 == 0 && g.wsrc == 0) {
+            let ss: Vec<Seg> = segs.iter().map(|g| Seg {
+                w_lo: g.w_lo, w_hi: g.w_hi, row_bytes: g.row_bytes, wtype: g.wtype,
+                nrows: g.nrows, k: g.k, in_off: g.in_off, in2_off: -1, norm_off: -1, ss_off: -1, ss_n: 0,
+                out_off: g.out_off, res_off: -1, ..Default::default()
+            }).collect();
+            self.mv(e, cls, &ss);
+            return;
+        }
         let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(64); }
@@ -1929,14 +2431,42 @@ impl Engine {
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        let npass: usize = std::env::var("INK_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(N_PASS).clamp(1, N_PASS);
+        for pass in 0..npass {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END { cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0); }
+            for ip in LOOP_START..LOOP_END {
+                cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0);
+            }
             bank = (blocks[prelude_blocks.len() + 1], cur);
         }
         for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
+        if std::env::var("INK_SPEC").is_ok() && t <= MAX_SPEC + 1 {
+            // logits and argmax for every row of the verification batch
+            let ar = self.ar;
+            // the output depth mix for every verification row, then one LM head over the batch
+            let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
+            st.push(b.vec(cur));
+            let jm = self.mix_job_off(&st, self.output_res_query as i32, 1, &[b.fin], &[self.output_norm as i32], E as u32);
+            self.mix_t(&e, C_OMIX, &[jm], t);
+            let (log_off, part_base) = if t == 1 {
+                self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, b.fin, ar.logits)]);
+                (ar.logits, ar.amax)
+            } else {
+                for r in 0..t {
+                    self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, b.fin + (r * E) as u32, ar.slogits + (r * self.output.rows as usize) as u32)]);
+                }
+                (ar.slogits, ar.samax)
+            };
+            let nparts = 128u32;
+            for r in 0..t {
+                let am = ArgmaxArgs { logits_off: log_off + (r * self.output.rows as usize) as u32, n: self.n_vocab as u32,
+                                      part_off: part_base + (r * 2 * nparts as usize) as u32, nparts, out_index: (p0 + r + 1) as u32, pad: [0; 3] };
+                self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+                self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+            }
+        }
         if logits {
             let ar = self.ar;
             let last = ((t - 1) * E) as u32;
@@ -1963,6 +2493,8 @@ impl Engine {
         let vo = |i: usize| b.vec(i);
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
         let cs_slot = (slot * NCH * 3) as u32;
+        let hist_base = (slot * (MAX_SPEC + 1) * NCH * 3) as u32;
+        let hist_stride = if std::env::var("INK_SPEC").is_ok() && t <= MAX_SPEC + 1 { (NCH * 3) as u32 } else { 0 };
         let tt = t as u32;
         let es = E as u32;
         let hatt = self.hgemm;      // fp16 path: k_attn_h, half q / gate, router on the fp16 FFN input
@@ -1998,7 +2530,8 @@ impl Engine {
             xin = b.cin;
         } else {
             let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
-            let mut ja = self.mix_job_off(&st, l.attn_res_query, nq, &b.inp[..nq as usize], &nn, es);
+            let qsel = l.attn_res_query;
+            let mut ja = self.mix_job_off(&st, qsel, nq, &b.inp[..nq as usize], &nn, es);
             if self.hgemm { for q in 0..nq as usize { ja.hout[q] = b.xh[q] as i32; } ja.nof32 = 0xF; }
             self.mix_t(e, C_MIXA, &[ja], t);
             xin = if l.swa { [b.inp[0]; 3] } else { [b.inp[0], b.inp[1], b.inp[2]] };
@@ -2058,9 +2591,9 @@ impl Engine {
             self.bind_kv(e, false);
         }
         if l.swa { kcopy(t.min(EXT), p0 + t - t.min(EXT), 1); }
-        let su = StateArgs { x_off: b.k, ldx: (NKV * HD) as u32, cs_off: cs_slot, nch: (NKV * HD) as u32, t: tt, pad: [0; 3] };
+        let su = StateArgs { x_off: b.k, ldx: (NKV * HD) as u32, cs_off: cs_slot, nch: (NKV * HD) as u32, t: tt, hist_off: hist_base, hist_stride, pad: 0 };
         self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
-        let su = StateArgs { x_off: b.v, ldx: (NKV * HD) as u32, cs_off: cs_slot + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: tt, pad: [0; 3] };
+        let su = StateArgs { x_off: b.v, ldx: (NKV * HD) as u32, cs_off: cs_slot + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: tt, hist_off: hist_base + (NKV * HD * 3) as u32, hist_stride, pad: 0 };
         self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
         // ---- attention (causal, query-tiled)
         let aa = AttnBArgs { t: tt, p0: p0 as u32, ring: 0, cap, k_base: pk, v_base: pv,
@@ -2071,8 +2604,27 @@ impl Engine {
                                  gate_off: sh(b.gate, if qgh { NH * HD / 2 } else { NH * HD }), out_off: sh(b.agh, NH * HD / 2), ghalf: qgh as u32, ..aa };
             self.go(e, C_ATTN, "k_attn_h", &ah, (n.div_ceil(32), NH, 1), 256);
         }
-        else if self.tensor { self.go(e, C_ATTN, "k_attn_bt", &aa, (t.div_ceil(32), NH, 1), 256); }
-        else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
+        else if (t == 1 || (std::env::var("INK_SPEC").is_ok() && t <= MAX_SPEC + 1)) && (std::env::var("INK_QATTN").is_ok() || !self.hgemm) && std::env::var("INK_NO_QATTN").is_err() {
+            for r in 0..t {
+                let pos = p0 + r;
+                let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
+                let kps = Self::split_kps(nkeys);
+                let nsplit = nkeys.div_ceil(kps);
+                let qa = QAttnArgs {
+                    pos: pos as u32, nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: 0,
+                    cap, k_base: pk, v_base: pv, qp_off: b.qp + (r * NH * HD) as u32, rp_off: b.rp + (r * NH * NREL) as u32,
+                    sink_off: b.sink + (r * NH) as u32, part_off: self.ar.part,
+                    relbias_w: l.rel_bias, kps: kps as u32, nsplit: nsplit as u32, sp0: 0, kpos0,
+                    ..Default::default()
+                };
+                self.go(e, C_ATTN, "k_attn_q1", &qa, (nsplit, NKV, 1), 128);
+                let ca = CombineArgs { part_off: self.ar.part, nsplit: nsplit as u32, gate_off: b.gate + (r * NH * HD) as u32, out_off: b.attn_g + (r * NH * HD) as u32, sink_off: b.sink };
+                self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
+            }
+        }
+        else if t == 1 && std::env::var("INK_ATTN1").is_ok() { self.go(e, C_ATTN, "k_attn_b1", &aa, (1, NKV, 1), 128); }
+        else if self.tensor && !(std::env::var("INK_SPEC").is_ok() && t <= MAX_SPEC + 1) { self.go(e, C_ATTN, "k_attn_bt", &aa, (t.div_ceil(32), NH, 1), 256); }
+        else { self.go(e, C_ATTN, "k_attn_b8", &aa, (t.div_ceil(8), NKV, 1), 128); }
         // ---- output projection + post-conv (+ residual)
         if self.hgemm {
             if !hatt { self.tohalf(e, C_WO, b.attn_g, NH * HD, b.agh, NH * HD, NH * HD, t, None); e.barrier(); }
@@ -2087,7 +2639,7 @@ impl Engine {
         let cv = ConvBArgs { y_off: sh(b.wo_y, E), ldy: es, res_off: sh(vo(cur), E), out_off: sh(vo(mid), E), cs_off: cs_slot + (2 * NKV * HD * 3) as u32,
                              convw_off: l.attn_post_conv, has_res: (!block_start) as u32, pad: 0 };
         self.go(e, C_WOPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
-        let su = StateArgs { x_off: b.wo_y, ldx: es, cs_off: cs_slot + (2 * NKV * HD * 3) as u32, nch: es, t: tt, pad: [0; 3] };
+        let su = StateArgs { x_off: b.wo_y, ldx: es, cs_off: cs_slot + (2 * NKV * HD * 3) as u32, nch: es, t: tt, hist_off: hist_base + (2 * NKV * HD * 3) as u32, hist_stride, pad: 0 };
         self.go(e, C_WOPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
         if block_start { blocks.push(cur); }
         // ---- FFN input
@@ -2112,6 +2664,22 @@ impl Engine {
         else { self.gemm(e, C_ROUTER, &[rs], n); }
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: nn_, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
+        if t == 1 && (std::env::var("INK_DECODE_MOE").is_ok() || !self.hgemm) {
+            let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
+            let out = va.alloc(&live);
+            let ma = MoeArgs {
+                logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, x_off: sh(x, E),
+                norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
+                gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes, gu_type: l.gu.ty,
+                act_off: b.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
+                dn_type: l.dn.ty, out_off: sh(vo(out), E), res_off: sh(vo(mid), E) as i32,
+                cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv, pad: [0; 3],
+            };
+            self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
+            self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
+            return out;
+        }
         let tile = 32usize;
         if self.hgemm {
             let ra = Route3Args { sel_off: b.sel, t: nn_, perm_off: b.perm, inv_off: b.inv, aw_off: b.aw, ind_off: b.ind, gu_y: (FF / 32) as u32,
@@ -2175,7 +2743,7 @@ impl Engine {
         let cv = ConvBArgs { y_off: sh(b.ffn_y, E), ldy: es, res_off: sh(vo(mid), E), out_off: sh(vo(out), E), cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
                              convw_off: l.ffn_post_conv, has_res: 1, pad: 0 };
         self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
-        let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
+        let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, hist_off: hist_base + ((2 * NKV * HD + E) * 3) as u32, hist_stride, pad: 0 };
         self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
         out
     }
