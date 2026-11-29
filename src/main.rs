@@ -27,6 +27,7 @@ commands:
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
   bench             greedy prefill + decode benchmark
   spec              DSpark speculative decoding (draft/verify, greedy; --draft PATH, --check vs baseline)
+  tapsdump          dev: capture (token, 4 DSpark taps) per position for draft retraining (-f FILE, -n N, -r OUT.bin)
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
@@ -501,6 +502,91 @@ fn routes(o: &Opts) {
     std::fs::write(&o.reference, out).unwrap();
 }
 
+/// dev: dump a GGUF's kv + tensor metadata through the engine's own parser (python reads it to
+/// build the draft trainer / converter). Uses --draft PATH if given, else -m.
+fn gvmeta(o: &Opts) {
+    use inkling::gguf::Gguf;
+    let default_draft = "draft/dspark-Inkling-2-Mini-Q8_0.gguf";
+    let path = if o.draft != default_draft { &o.draft } else { &o.model };
+    let g = Gguf::open(path).unwrap();
+    println!("PATH {path}");
+    let mut kvs: Vec<(&String, &inkling::gguf::Value)> = g.kv.iter().collect();
+    kvs.sort_by_key(|(k, _)| (**k).clone());
+    for (k, v) in kvs { println!("KV {k}={v:?}"); }
+    let mut ts: Vec<(&String, &inkling::gguf::Tensor)> = g.tensors.iter().collect();
+    ts.sort_by_key(|(k, _)| (**k).clone());
+    for (name, t) in ts {
+        println!("T {name} ty={} ne={:?} off={} nbytes={}", t.ty, t.ne, t.file_off, t.nbytes);
+    }
+}
+
+/// dev: capture (token id, 4 DSpark taps) per position for draft retraining.
+/// Prefills the prompt in ≤64-token chunks with full tap capture (verify path), then greedily
+/// decodes `n` tokens capturing the taps of every position. Records, per position i:
+/// u32 id_i (the token at i), then 4*DE f32 taps (slots visits 5/23/41 + the normalised final row).
+/// The trainer replays the DSpark draft forward against these (taps -> true next token) pairs.
+fn tapsdump(o: &Opts) {
+    use inkling::draft::{DE, VPAD};
+    use std::io::Write;
+    let eng = Engine::load(&o.model, o.ctx);
+    let tk = Tokenizer::load(&eng.g);
+    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+    let toks = tk.encode(&text, true);
+    let nrec = o.n.max(8);
+    let ndec = nrec + 8;                      // +8 tail so the trainer has supervision for all links
+    let total = toks.len() + ndec;
+    assert!(total + 8 <= o.ctx, "tapsdump: ctx {} too small for {} tokens; use -c {}", o.ctx, total, total + 8);
+    let taps = eng.gpu.buffer(4 * 64 * DE * 4);
+    *eng.taps.borrow_mut() = Some(taps.clone());
+    eng.taps_rows.set(64);
+    eng.set_tokens(0, &toks);
+    eng.reserve(total + 8, true);
+    eng.ensure_batch(64);
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&o.reference).unwrap());
+    out.write_all(&0x54534150u32.to_le_bytes()).unwrap();       // "TAPS"
+    out.write_all(&(DE as u32).to_le_bytes()).unwrap();
+    out.write_all(&((toks.len() + nrec) as u64).to_le_bytes()).unwrap();  // record count; ids 0..n_records+8 (trailer)
+    let saved_tail = eng.tail.get();
+    eng.tail.set(false);                        // every row must compute exactly for the taps
+    let snap_row = |c: *const f32, s: usize, r: usize, out: &mut std::io::BufWriter<std::fs::File>| {
+        let row = unsafe { std::slice::from_raw_parts(c.add((s * 64 + r) * DE), DE) };
+        for &v in row { out.write_all(&v.to_le_bytes()).unwrap(); }
+    };
+    // ---- prompt prefill: tap capturing chunks of <=64 (all 4 slots; slot 3 exact with tail=false)
+    let mut p0 = 0usize;
+    while p0 < toks.len() {
+        let t = (toks.len() - p0).min(64);
+        let cb = eng.gpu.cmd();
+        eng.encode_prefill(&cb, p0, t, false, false);
+        cb.commit(); cb.waitUntilCompleted();
+        let c = taps.contents().as_ptr() as *const f32;
+        for r in 0..t {
+            out.write_all(&toks[p0 + r].to_le_bytes()).unwrap();
+            for s in 0..4 { snap_row(c, s, r, &mut out); }
+        }
+        p0 += t;
+    }
+    // ---- greedy decode with tap capture, recording positions len..len+nrec
+    let mut pos = toks.len();
+    while pos < total {
+        eng.gen_reserve(pos);
+        eng.step(pos, true, true).waitUntilCompleted();
+        if pos < toks.len() + nrec {
+            let c = taps.contents().as_ptr() as *const f32;
+            out.write_all(&eng.token_at(pos).to_le_bytes()).unwrap();
+            for s in 0..4 { snap_row(c, s, 0, &mut out); }
+        }
+        pos += 1;
+        if pos % 2000 == 0 { eprintln!("tapsdump: {pos}/{total} positions"); }
+    }
+    eng.tail.set(saved_tail);
+    // trailer: the extra decoded ids (positions len+nrec .. total-1) the trainer needs for the last
+    // links' supervision. The trainer reconstructs ids[0..total] = recorded ids + this trailer.
+    for p in (toks.len() + nrec)..total { out.write_all(&eng.token_at(p).to_le_bytes()).unwrap(); }
+    out.flush().unwrap();
+    eprintln!("tapsdump: wrote {} records (+{} tail ids) to {}", nrec + toks.len(), ndec - nrec, o.reference);
+}
+
 /// dev: cost of a batched pass of T tokens vs one decode step
 fn vcost(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
@@ -528,6 +614,8 @@ fn main() {
         "debug" => debug(&o),
         "prof" => prof(&o),
         "routes" => routes(&o),
+        "tapsdump" => tapsdump(&o),
+        "gvmeta" => gvmeta(&o),
         "vcost" => vcost(&o),
         "prof_pf" => prof_pf(&o),
         "kmoe" => {

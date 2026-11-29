@@ -2437,19 +2437,32 @@ impl Engine {
                 self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
                 self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
             }
-        } else if logits {
-            let ar = self.ar;
-            let last = ((t - 1) * E) as u32;
-            let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
-            st.push(b.vec(cur) + last);
-            let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
-            self.mix(&e, C_OMIX, &[j]);
-            self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
-            if argmax {
-                let nparts = 128u32;
-                let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: (p0 + t) as u32, pad: [0; 3] };
-                self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
-                self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+        } else {
+            // DSpark slot 3 (the normalised final row, depth-mixed) for every row of a plain prefill.
+            // Only when tap capture is enabled (the spec path): the dense fleet never sets `taps`, so
+            // this costs nothing there. Exact only without the hgemm tail trim (`tail=false`, as the
+            // spec path sets it); tapsdump mirrors that.
+            if self.taps.borrow().is_some() {
+                let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
+                st.push(b.vec(cur));
+                let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[b.wo_y], &[self.output_norm as i32], es);
+                self.mix_t(&e, C_OMIX, &[j], t);
+                self.tap(&e, b.wo_y, 3, t, es);
+            }
+            if logits {
+                let ar = self.ar;
+                let last = ((t - 1) * E) as u32;
+                let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
+                st.push(b.vec(cur) + last);
+                let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
+                self.mix(&e, C_OMIX, &[j]);
+                self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+                if argmax {
+                    let nparts = 128u32;
+                    let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: (p0 + t) as u32, pad: [0; 3] };
+                    self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+                    self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+                }
             }
         }
         e.end();
