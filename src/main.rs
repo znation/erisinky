@@ -757,8 +757,10 @@ fn run_kv_run(o: &Opts) {
         eprintln!("kv-run: load_session_from_engine: {e}"); return;
     }
     if std::env::var("KV_CHECK").is_ok() {
+        let base = sess.n_past;
         let mut dense_tok = first;
         let mut b1_tok = first;
+        let mut first_dense_next = None;
         for step in 0..2 {
             let p = sess.n_past;
             eng.set_tokens(p, &[dense_tok]);
@@ -776,9 +778,24 @@ fn run_kv_run(o: &Opts) {
                 Err(e) => format!("ERR {e}"),
             };
             eprintln!("[kv-check] step{step} dense={dense_next} b1={b1_next}");
+            if step == 0 { first_dense_next = Some(dense_next); }
             if std::env::var("KV_CS_DIFF").is_ok() { pool.debug_cs_diff(&eng); }
             dense_tok = dense_next;
             b1_tok = b1_next.split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
+        }
+        if let Some(dn) = first_dense_next {
+            pool.reset_session(&mut ks);
+            if pool.load_session_from_engine(&mut ks, base + 1, dn).is_ok() {
+                ks.next_tok = dn;
+                match pool.step_single_logits(&mut ks) {
+                    Ok(v) => {
+                        let nan = v.iter().filter(|x| !x.is_finite()).count();
+                        let m = v.iter().enumerate().filter(|(_,x)| x.is_finite()).max_by(|a,b| a.1.partial_cmp(b.1).unwrap());
+                        eprintln!("[kv-check] reload-dense-state: nan={nan} argmax={:?}", m.map(|x| (x.0, *x.1)));
+                    }
+                    Err(e) => eprintln!("[kv-check] reload step ERR {e}"),
+                }
+            } else { eprintln!("[kv-check] reload load failed"); }
         }
         return;
     }
