@@ -2359,6 +2359,7 @@ impl<'a> Kv256kPool<'a> {
         // 2. FP16 CS_POOL (half!) + 16 KiB static per-head DC key mean buffer
         let cs_bytes = cfg.max_active_batch * CS_SEQ_ELEMS * 4;
         let cs_pool_hcs = mem.try_alloc(&eng.gpu, cs_bytes, "kv256k_cs_hcs")?;
+        unsafe { std::ptr::write_bytes(cs_pool_hcs.contents().as_ptr() as *mut u8, 0, cs_bytes); }
         let k_dc_mean = mem.try_alloc(&eng.gpu, N_FULL * NKV * HD * 2, "kv256k_dc_mean")?;
         unsafe { std::ptr::write_bytes(k_dc_mean.contents().as_ptr() as *mut u8, 0, k_dc_mean.length()); }
 
@@ -4723,6 +4724,28 @@ impl<'a> Kv256kPool<'a> {
     /// Execute one complete 48-layer GPU decode step for a single session (`max_active_batch == 1`),
     /// extract full-vocab un-softcapped logits via `k_lmhead_slice_sg4`, advance `sess.pos += 1`,
     /// and summarize any newly completed full page!
+    pub fn debug_cs_diff(&self, eng: &Engine) {
+        let b = self.cs_pool_hcs.contents().as_ptr() as *const f32;
+        let d = eng.cs.contents().as_ptr() as *const f32;
+        let dims = [NKV * HD, NKV * HD, E, E];
+        for slot in [0usize, 18, 23, 43, 47] {
+            let mut boff = slot * 3 * NCH;
+            let mut doff = slot * NCH * 3;
+            for (br, &dim) in dims.iter().enumerate() {
+                let mut mx = 0.0f32;
+                for ch in 0..dim {
+                    for tap in 0..3 {
+                        let bv = unsafe { *b.add(boff + tap * dim + ch) };
+                        let dv = unsafe { *d.add(doff + ch * 3 + tap) };
+                        mx = mx.max((bv - dv).abs());
+                    }
+                }
+                eprintln!("[cs-diff] slot {slot} b{br} maxdiff {mx:.4}");
+                boff += 3 * dim; doff += dim * 3;
+            }
+        }
+    }
+
     pub fn step_single_logits(&mut self, sess: &mut Kv256kSession) -> Result<Vec<f32>, String> {
         let use_mv = Self::use_b1_mv();
         assert!(use_mv || self.da.cap == 1, "step_single_logits requires arena cap == 1");

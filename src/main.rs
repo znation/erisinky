@@ -776,6 +776,7 @@ fn run_kv_run(o: &Opts) {
                 Err(e) => format!("ERR {e}"),
             };
             eprintln!("[kv-check] step{step} dense={dense_next} b1={b1_next}");
+            if std::env::var("KV_CS_DIFF").is_ok() { pool.debug_cs_diff(&eng); }
             dense_tok = dense_next;
             b1_tok = b1_next.split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
         }
