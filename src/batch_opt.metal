@@ -408,7 +408,7 @@ kernel void k_moe_sg1(device const uchar * W [[buffer(0)]], device float * A [[b
 
 template <int NSG>
 kernel void k_wo_post_sg_hcs(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]],
-                             device float * A [[buffer(2)]], device half * CS [[buffer(4)]],
+                             device float * A [[buffer(2)]], device float * CS [[buffer(4)]],
                              constant WoPostArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                              uint2 tgq [[threadgroup_position_in_grid]],
                              ushort tid [[thread_index_in_threadgroup]],
@@ -449,7 +449,7 @@ kernel void k_wo_post_sg_hcs(device const uchar * W [[buffer(0)]], device const 
             const uint tap0 = seq_pos[t] % 3u;
             const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
             const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
-            device half * hb = CS + branch_base + (ulong) seq_cs[t] * (3ul * E);
+            device float * hb = CS + branch_base + (ulong) seq_cs[t] * (3ul * E);
             const float4 h0 = float4(*(device const half4 *) (hb + (ulong) tap0 * E + r));
             const float4 h1 = float4(*(device const half4 *) (hb + (ulong) tap1 * E + r));
             const float4 h2 = float4(*(device const half4 *) (hb + (ulong) tap2 * E + r));
@@ -465,11 +465,11 @@ kernel void k_wo_post_sg_hcs(device const uchar * W [[buffer(0)]], device const 
         }
     }
 }
-template [[host_name("k_wo_post_sg8_hcs")]] kernel void k_wo_post_sg_hcs<8>(device const uchar *, device const uchar *, device float *, device half *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
-template [[host_name("k_wo_post_sg4_hcs")]] kernel void k_wo_post_sg_hcs<4>(device const uchar *, device const uchar *, device float *, device half *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
+template [[host_name("k_wo_post_sg8_hcs")]] kernel void k_wo_post_sg_hcs<8>(device const uchar *, device const uchar *, device float *, device float *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
+template [[host_name("k_wo_post_sg4_hcs")]] kernel void k_wo_post_sg_hcs<4>(device const uchar *, device const uchar *, device float *, device float *, constant WoPostArgs &, device const uint *, uint2, ushort, ushort);
 
 kernel void k_moe_comb_post_hcs(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                                device half * CS [[buffer(4)]], constant MoeCombPostArgs & a [[buffer(5)]],
+                                device float * CS [[buffer(4)]], constant MoeCombPostArgs & a [[buffer(5)]],
                                 device const uint * META [[buffer(7)]],
                                 uint2 tgp [[threadgroup_position_in_grid]],
                                 ushort tid [[thread_index_in_threadgroup]]) {
@@ -482,7 +482,7 @@ kernel void k_moe_comb_post_hcs(device const uchar * PB [[buffer(1)]], device fl
     const uint tap0 = META[a.seq_pos_off + t] % 3u;
     const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
     const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
-    device half * hb = CS + cs_branch_base(a.layer_slot, 3u, a.max_batch) + (ulong) META[a.seq_cs_off + t] * (3ul * E);
+    device float * hb = CS + cs_branch_base(a.layer_slot, 3u, a.max_batch) + (ulong) META[a.seq_cs_off + t] * (3ul * E);
     device const float * cw = (device const float *) (PB + a.convw_t_off);
     const float4 h0 = float4(*(device const half4 *) (hb + (ulong) tap0 * E + c));
     const float4 h1 = float4(*(device const half4 *) (hb + (ulong) tap1 * E + c));
@@ -544,7 +544,7 @@ inline void dot_q4k_half(device const uchar * const * w, int nb, device const ha
 // Streaming B=1 Q4_K wo matvec reading half agh directly + fused FP16 CS branch-2 ring post-conv + optional residual.
 // Grid: (ceil(nrows / 8), 1, 1), TG = 128 (4 simdgroups x 2 rows/sg = 8 rows/TG).
 kernel void k_wo_mv_hcs(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]],
-                        device float * A [[buffer(2)]], device half * CS [[buffer(4)]],
+                        device float * A [[buffer(2)]], device float * CS [[buffer(4)]],
                         constant WoPostArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                         uint tg [[threadgroup_position_in_grid]],
                         ushort sg [[simdgroup_index_in_threadgroup]],
@@ -562,7 +562,7 @@ kernel void k_wo_mv_hcs(device const uchar * W [[buffer(0)]], device const uchar
         const uint tap0 = META[a.seq_pos_off] % 3u;
         const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
         const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
-        device half * hb = CS + cs_branch_base(a.layer_slot, 2u, a.max_batch) + (ulong) META[a.seq_cs_off] * (3ul * E);
+        device float * hb = CS + cs_branch_base(a.layer_slot, 2u, a.max_batch) + (ulong) META[a.seq_cs_off] * (3ul * E);
         device const float * cw = (device const float *) (PB + a.convw_t_off);
         const float ys[2] = { y0, y1 };
         const half2 h0_2 = *(device const half2 *) (hb + (ulong) tap0 * E + row0);
@@ -594,7 +594,7 @@ struct MoeDownHcsArgs {
 };
 
 kernel void k_moe_down_hcs(device const uchar * W [[buffer(0)]], device const uchar * PB [[buffer(1)]],
-                           device float * A [[buffer(2)]], device half * CS [[buffer(4)]],
+                           device float * A [[buffer(2)]], device float * CS [[buffer(4)]],
                            constant MoeDownHcsArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                            uint tg [[threadgroup_position_in_grid]],
                            ushort sg [[simdgroup_index_in_threadgroup]],
@@ -616,16 +616,14 @@ kernel void k_moe_down_hcs(device const uchar * W [[buffer(0)]], device const uc
         const uint tap0 = META[a.seq_pos_off] % 3u;
         const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
         const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
-        device half * hb = CS + cs_branch_base(a.layer_slot, 3u, a.max_batch) + (ulong) META[a.seq_cs_off] * (3ul * E);
+        device float * hb = CS + cs_branch_base(a.layer_slot, 3u, a.max_batch) + (ulong) META[a.seq_cs_off] * (3ul * E);
         device const float * cw = (device const float *) (PB + a.convw_t_off);
         const float ys[2] = { y0, y1 };
-        const half2 h0_2 = *(device const half2 *) (hb + (ulong) tap0 * E + row0);
-        const half2 h1_2 = *(device const half2 *) (hb + (ulong) tap1 * E + row0);
-        const half2 h2_2 = *(device const half2 *) (hb + (ulong) tap2 * E + row0);
-        *(device half2 *) (hb + (ulong) tap0 * E + row0) = half2(half(y0), half(y1));
-        const float h0[2] = { float(h0_2.x), float(h0_2.y) };
-        const float h1[2] = { float(h1_2.x), float(h1_2.y) };
-        const float h2[2] = { float(h2_2.x), float(h2_2.y) };
+        const float h0[2] = { hb[(ulong) tap0 * E + row0], hb[(ulong) tap0 * E + row0 + 1] };
+        const float h1[2] = { hb[(ulong) tap1 * E + row0], hb[(ulong) tap1 * E + row0 + 1] };
+        const float h2[2] = { hb[(ulong) tap2 * E + row0], hb[(ulong) tap2 * E + row0 + 1] };
+        hb[(ulong) tap0 * E + row0] = y0;
+        hb[(ulong) tap0 * E + row0 + 1] = y1;
         for (int rr = 0; rr < 2; rr++) {
             const uint r = row0 + (uint) rr;
             const float conv = cw[0 * E + r] * h0[rr] + cw[1 * E + r] * h1[rr] + cw[2 * E + r] * h2[rr] + cw[3 * E + r] * ys[rr];
@@ -635,7 +633,7 @@ kernel void k_moe_down_hcs(device const uchar * W [[buffer(0)]], device const uc
 }
 
 // Fast GPU zero of specific sequence slots in FP16 slot-major CS_POOL. Grid: (ceil(CS_NCH / 256), n, 48), TG = 256.
-kernel void k_zero_cs_hcs(device half * POOL [[buffer(4)]], constant CopyCsArgs & a [[buffer(5)]],
+kernel void k_zero_cs_hcs(device float * POOL [[buffer(4)]], constant CopyCsArgs & a [[buffer(5)]],
                           device const uint * META [[buffer(7)]],
                           uint3 tgp [[threadgroup_position_in_grid]],
                           ushort tid [[thread_index_in_threadgroup]]) {
@@ -648,14 +646,14 @@ kernel void k_zero_cs_hcs(device half * POOL [[buffer(4)]], constant CopyCsArgs 
     else if (ch < 2u * NKV * HD) { branch = 1u; lc = ch - NKV * HD; dim = NKV * HD; }
     else if (ch < 2u * NKV * HD + E) { branch = 2u; lc = ch - 2u * NKV * HD; dim = E; }
     else { branch = 3u; lc = ch - (2u * NKV * HD + E); dim = E; }
-    device half * dst = POOL + cs_branch_base(slot, branch, a.max_batch) + (ulong) seq_cs * (3ul * dim);
-    dst[0ul * dim + lc] = half(0.0h);
-    dst[1ul * dim + lc] = half(0.0h);
-    dst[2ul * dim + lc] = half(0.0h);
+    device float * dst = POOL + cs_branch_base(slot, branch, a.max_batch) + (ulong) seq_cs * (3ul * dim);
+    dst[0ul * dim + lc] = 0.0f;
+    dst[1ul * dim + lc] = 0.0f;
+    dst[2ul * dim + lc] = 0.0f;
 }
 
 // Broadcast Engine's AoS fp32 conv state [48][NCH][3] into FP16 slot-major SoA ring CS_POOL.
-kernel void k_broadcast_cs_hcs(device const float * SRC [[buffer(4)]], device half * POOL [[buffer(8)]],
+kernel void k_broadcast_cs_hcs(device const float * SRC [[buffer(4)]], device float * POOL [[buffer(8)]],
                                constant CopyCsArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                                uint3 tgp [[threadgroup_position_in_grid]],
                                ushort tid [[thread_index_in_threadgroup]]) {
@@ -664,7 +662,7 @@ kernel void k_broadcast_cs_hcs(device const float * SRC [[buffer(4)]], device ha
     const uint seq_cs = META[a.dst_off + tgp.y];
     const uint slot = tgp.z;
     device const float * src = SRC + ((ulong) slot * CS_NCH + ch) * 3ul;
-    const half h0 = half(src[0]), h1 = half(src[1]), h2 = half(src[2]);
+    const float h0 = src[0], h1 = src[1], h2 = src[2];
     const uint tap0 = a.prefix_len % 3u;
     const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
     const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
@@ -673,7 +671,7 @@ kernel void k_broadcast_cs_hcs(device const float * SRC [[buffer(4)]], device ha
     else if (ch < 2u * NKV * HD) { branch = 1u; lc = ch - NKV * HD; dim = NKV * HD; }
     else if (ch < 2u * NKV * HD + E) { branch = 2u; lc = ch - 2u * NKV * HD; dim = E; }
     else { branch = 3u; lc = ch - (2u * NKV * HD + E); dim = E; }
-    device half * dst = POOL + cs_branch_base(slot, branch, a.max_batch) + (ulong) seq_cs * (3ul * dim);
+    device float * dst = POOL + cs_branch_base(slot, branch, a.max_batch) + (ulong) seq_cs * (3ul * dim);
     dst[(ulong) tap0 * dim + lc] = h0;
     dst[(ulong) tap1 * dim + lc] = h1;
     dst[(ulong) tap2 * dim + lc] = h2;
@@ -681,7 +679,7 @@ kernel void k_broadcast_cs_hcs(device const float * SRC [[buffer(4)]], device ha
 
 // Single-pass fused paged decode attention (exact mirror of k_attn_paged_b, using FP16 CS_POOL).
 kernel void k_attn_paged_b_hcs(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                               device kv_t * KV [[buffer(3)]], device half * CS [[buffer(4)]],
+                               device kv_t * KV [[buffer(3)]], device float * CS [[buffer(4)]],
                                constant PagedAttnArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
                                uint3 tgp [[threadgroup_position_in_grid]],
                                ushort tid [[thread_index_in_threadgroup]],
@@ -730,7 +728,7 @@ kernel void k_attn_paged_b_hcs(device const uchar * PB [[buffer(1)]], device flo
         const uint dim = NKV * HD;
         const float scl = a.kdyn_off >= 0 ? (1.0f / 3.0f) : 0.4472135954999579f;
         for (int which = 0; which < 2; which++) {
-            device half * hb = CS + cs_branch_base(a.layer_slot, (uint) which, a.max_batch) + (ulong) seq_cs * (3ul * dim);
+            device float * hb = CS + cs_branch_base(a.layer_slot, (uint) which, a.max_batch) + (ulong) seq_cs * (3ul * dim);
             device const float * w = (device const float *) (PB + (which == 0 ? a.kconv_t_w : a.vconv_t_w));
             const float x = A[(which == 0 ? a.k_off : a.v_off) + (ulong) b * dim + c];
             const float h0 = float(hb[(ulong) tap0 * dim + c]);
@@ -923,19 +921,19 @@ struct ChunkConvHcsArgs {
 };
 
 kernel void k_postconv_hcs_chunk(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                                 device const half * CS [[buffer(4)]], constant ChunkConvHcsArgs & a [[buffer(5)]],
+                                 device const float * CS [[buffer(4)]], constant ChunkConvHcsArgs & a [[buffer(5)]],
                                  uint2 tgp [[threadgroup_position_in_grid]],
                                  ushort tid [[thread_index_in_threadgroup]]) {
     const uint t = tgp.y, c = tgp.x * 256u + tid;
     if (c >= E || t >= a.T) return;
     const uint tap0 = a.p0 % 3u, tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u), tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
     const uint taps[3] = { tap0, tap1, tap2 };
-    device const half * hb = CS + cs_branch_base(a.layer_slot, a.branch, a.max_batch) + (ulong) a.seq_cs * (3ul * E);
+    device const float * hb = CS + cs_branch_base(a.layer_slot, a.branch, a.max_batch) + (ulong) a.seq_cs * (3ul * E);
     device const float * w = (device const float *) (PB + a.convw_t_off);
     float x[4];
     for (int j = 0; j < 4; j++) {
         const int lt = int(t) - 3 + j;
-        x[j] = lt >= 0 ? A[a.y_off + (ulong) lt * a.ldy + c] : float(hb[(ulong) taps[3 + lt] * E + c]);
+        x[j] = lt >= 0 ? A[a.y_off + (ulong) lt * a.ldy + c] : hb[(ulong) taps[3 + lt] * E + c];
     }
     const float o = (x[3] + w[0 * E + c] * x[0] + w[1 * E + c] * x[1] + w[2 * E + c] * x[2] + w[3 * E + c] * x[3]) * 0.4472135954999579f;
     A[a.out_off + (ulong) t * E + c] = (a.has_res ? A[a.res_off + (ulong) t * E + c] : 0.0f) + o;
@@ -949,20 +947,20 @@ struct StateHcsArgs {
     uint T, pad0, pad1, pad2;
 };
 
-kernel void k_state_upd_hcs(device const float * A [[buffer(2)]], device half * CS [[buffer(4)]],
+kernel void k_state_upd_hcs(device const float * A [[buffer(2)]], device float * CS [[buffer(4)]],
                             constant StateHcsArgs & a [[buffer(5)]],
                             uint tg [[threadgroup_position_in_grid]],
                             ushort tid [[thread_index_in_threadgroup]]) {
     const uint c = tg * 256u + tid;
     if (c >= a.nch) return;
     const uint dim = a.nch;
-    device half * hb = CS + cs_branch_base(a.layer_slot, a.branch, a.max_batch) + (ulong) a.seq_cs * (3ul * dim);
+    device float * hb = CS + cs_branch_base(a.layer_slot, a.branch, a.max_batch) + (ulong) a.seq_cs * (3ul * dim);
     const uint ot0 = a.p0 % 3u, ot1 = (ot0 == 2u) ? 0u : (ot0 + 1u), ot2 = (ot1 == 2u) ? 0u : (ot1 + 1u);
-    const half oldh[3] = { hb[(ulong) ot0 * dim + c], hb[(ulong) ot1 * dim + c], hb[(ulong) ot2 * dim + c] };
-    half v[3];
+    const float oldh[3] = { hb[(ulong) ot0 * dim + c], hb[(ulong) ot1 * dim + c], hb[(ulong) ot2 * dim + c] };
+    float v[3];
     for (int j = 0; j < 3; j++) {
         const int idx = int(a.T) + j;
-        v[j] = idx >= 3 ? half(A[a.x_off + (ulong) (idx - 3) * a.ldx + c]) : oldh[idx];
+        v[j] = idx >= 3 ? A[a.x_off + (ulong) (idx - 3) * a.ldx + c] : oldh[idx];
     }
     const uint nt0 = (a.p0 + a.T) % 3u, nt1 = (nt0 == 2u) ? 0u : (nt0 + 1u), nt2 = (nt1 == 2u) ? 0u : (nt1 + 1u);
     hb[(ulong) nt0 * dim + c] = v[0];
@@ -1287,7 +1285,7 @@ struct WhtKvPrepArgs {
 };
 
 kernel void k_kvprep_wht_write(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                               device uint * KV_COMP [[buffer(3)]], device half * CS [[buffer(4)]],
+                               device uint * KV_COMP [[buffer(3)]], device float * CS [[buffer(4)]],
                                constant WhtKvPrepArgs & a [[buffer(5)]], device half * KV_SCALES [[buffer(6)]],
                                device const uint * META [[buffer(7)]],
                                device const half * K_DC_MEAN [[buffer(10)]],
@@ -1323,19 +1321,19 @@ kernel void k_kvprep_wht_write(device const uchar * PB [[buffer(1)]], device flo
         const uint tap1 = (tap0 == 2u) ? 0u : (tap0 + 1u);
         const uint tap2 = (tap1 == 2u) ? 0u : (tap1 + 1u);
         for (int which = 0; which < 2; which++) {
-            device half * hb = CS + cs_branch_base(a.layer_slot, (uint) which, a.max_batch) + (ulong) seq_cs * (3ul * dim);
+            device float * hb = CS + cs_branch_base(a.layer_slot, (uint) which, a.max_batch) + (ulong) seq_cs * (3ul * dim);
             device const float * w = (device const float *) (PB + (which == 0 ? a.kconv_t_w : a.vconv_t_w));
             const float x = A[(which == 0 ? a.k_off : a.v_off) + (ulong) idx * dim + c];
-            const float h0 = float(hb[(ulong) tap0 * dim + c]);
-            const float h1 = float(hb[(ulong) tap1 * dim + c]);
-            const float h2 = float(hb[(ulong) tap2 * dim + c]);
+            const float h0 = hb[(ulong) tap0 * dim + c];
+            const float h1 = hb[(ulong) tap1 * dim + c];
+            const float h2 = hb[(ulong) tap2 * dim + c];
             float acc = w[0 * dim + c] * h0 + w[1 * dim + c] * h1 + w[2 * dim + c] * h2 + w[3 * dim + c] * x;
             const int dyn = which == 0 ? a.kdyn_off : a.vdyn_off;
             if (dyn >= 0) {
                 device const float * tp = A + dyn + (ulong) idx * 32ul + g * 4u;
                 acc += tp[0] * x + tp[1] * h2 + tp[2] * h1 + tp[3] * h0;
             }
-            hb[(ulong) tap0 * dim + c] = half(x);
+            hb[(ulong) tap0 * dim + c] = x;
             if (which == 0) kx = (x + acc) * scl; else vx = (x + acc) * scl;
         }
     } else {
@@ -1343,7 +1341,7 @@ kernel void k_kvprep_wht_write(device const uchar * PB [[buffer(1)]], device flo
         const uint taps[3] = { tap0, tap1, tap2 };
         for (int which = 0; which < 2; which++) {
             const uint xo = which == 0 ? a.k_off : a.v_off;
-            device const half * hb = CS + cs_branch_base(a.layer_slot, (uint) which, a.max_batch) + (ulong) seq_cs * (3ul * dim);
+            device const float * hb = CS + cs_branch_base(a.layer_slot, (uint) which, a.max_batch) + (ulong) seq_cs * (3ul * dim);
             device const float * w = (device const float *) (PB + (which == 0 ? a.kconv_t_w : a.vconv_t_w));
             float x[4];
             for (int j = 0; j < 4; j++) {
@@ -2938,7 +2936,7 @@ struct TieredSwaAttnArgs {
 };
 
 kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                                device uchar * SWA_INNER [[buffer(3)]], device half * CS [[buffer(4)]],
+                                device uchar * SWA_INNER [[buffer(3)]], device float * CS [[buffer(4)]],
                                 constant TieredSwaAttnArgs & a [[buffer(5)]],
                                 device half * SWA_INNER_SC [[buffer(6)]], device const uint * META [[buffer(7)]],
                                 device const uint * SWA_OUTER_COMP [[buffer(8)]],
@@ -2991,14 +2989,14 @@ kernel void k_attn_swa_tiered_b(device const uchar * PB [[buffer(1)]], device fl
         const uint dim = NKV * HD;
         const float scl = 0.4472135954999579f;
         for (int which = 0; which < 2; which++) {
-            device half * hb = CS + cs_branch_base(a.layer_slot, (uint) which, a.max_batch) + (ulong) seq_cs * (3ul * dim);
+            device float * hb = CS + cs_branch_base(a.layer_slot, (uint) which, a.max_batch) + (ulong) seq_cs * (3ul * dim);
             device const float * w = (device const float *) (PB + (which == 0 ? a.kconv_t_w : a.vconv_t_w));
             const float x = A[(which == 0 ? a.k_off : a.v_off) + (ulong) b * dim + c];
-            const float h0 = float(hb[(ulong) tap0 * dim + c]);
-            const float h1 = float(hb[(ulong) tap1 * dim + c]);
-            const float h2 = float(hb[(ulong) tap2 * dim + c]);
+            const float h0 = hb[(ulong) tap0 * dim + c];
+            const float h1 = hb[(ulong) tap1 * dim + c];
+            const float h2 = hb[(ulong) tap2 * dim + c];
             const float acc = w[0 * dim + c] * h0 + w[1 * dim + c] * h1 + w[2 * dim + c] * h2 + w[3 * dim + c] * x;
-            hb[(ulong) tap0 * dim + c] = half(x);
+            hb[(ulong) tap0 * dim + c] = x;
             if (which == 0) kx = (x + acc) * scl; else vx = (x + acc) * scl;
         }
     }
@@ -3293,7 +3291,7 @@ struct SwaChunkPrepArgs {
 };
 
 kernel void k_swa_prep_chunk(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                             device const half * CS [[buffer(4)]], constant SwaChunkPrepArgs & a [[buffer(5)]],
+                             device const float * CS [[buffer(4)]], constant SwaChunkPrepArgs & a [[buffer(5)]],
                              device const uint * META [[buffer(7)]],
                              device half * CHUNK_KV [[buffer(11)]],
                              uint2 tgp [[threadgroup_position_in_grid]],
@@ -3321,7 +3319,7 @@ kernel void k_swa_prep_chunk(device const uchar * PB [[buffer(1)]], device float
     float kx = 0.0f, vx = 0.0f;
     for (int which = 0; which < 2; which++) {
         const uint xo = which == 0 ? a.k_off : a.v_off;
-        device const half * hb = CS + cs_branch_base(a.layer_slot, (uint) which, a.max_batch) + (ulong) seq_cs * (3ul * dim);
+        device const float * hb = CS + cs_branch_base(a.layer_slot, (uint) which, a.max_batch) + (ulong) seq_cs * (3ul * dim);
         device const float * w = (device const float *) (PB + (which == 0 ? a.kconv_t_w : a.vconv_t_w));
         float x[4];
         for (int j = 0; j < 4; j++) {

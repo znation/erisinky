@@ -743,7 +743,7 @@ fn run_kv_run(o: &Opts) {
         use_centroids: std::env::var("KV_CENT").is_ok(), use_wht2_sketch: std::env::var("KV_NO_WHT2").is_err(),
         use_tiered_swa: std::env::var("KV_NO_TSWA").is_err(), swa_inner_fp16: std::env::var("KV_SWA8").is_err(),
         use_dc_mean: std::env::var("KV_DC").is_ok(),
-        duo: DuoHeadConfig::all_retrieval(), max_mem_bytes: 8 << 30,
+        duo: DuoHeadConfig::all_retrieval(), max_mem_bytes: std::env::var("KV_MAXMEM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(4096) * (1 << 20),
         sum_pool_pages: n_pages, hot_full_pages: n_pages, chunk_cap: 0,
     };
     let dc_on = cfg.use_dc_mean;
@@ -757,22 +757,29 @@ fn run_kv_run(o: &Opts) {
         eprintln!("kv-run: load_session_from_engine: {e}"); return;
     }
     if std::env::var("KV_CHECK").is_ok() {
-        let p = sess.n_past;
-        eng.set_tokens(p, &[first]);
-        eng.gen_reserve(p);
-        eng.ensure_batch(1);
-        let cb = eng.gpu.cmd();
-        eng.encode_prefill(&cb, p, 1, true, true);
-        cb.commit(); cb.waitUntilCompleted();
-        let dense_next = eng.token_at(p + 1);
-        ks.next_tok = first;
-        let b1_logits = pool.step_single_logits(&mut ks);
-        let b1_next = match b1_logits {
-            Ok(v) => { let nan = v.iter().filter(|x| !x.is_finite()).count(); let m = v.iter().enumerate().filter(|(_,x)| x.is_finite()).max_by(|a,b| a.1.partial_cmp(b.1).unwrap()); match m { Some(m) => format!("{} max {:.3} nan {} first {:?}", m.0, m.1, nan, &v[..8]), None => format!("all nonfinite nan {}", nan) } },
-            Err(e) => format!("ERR {e}"),
-        };
-        let dl = eng.logits(); let dm = dl.iter().enumerate().max_by(|a,b| a.1.partial_cmp(b.1).unwrap()).unwrap();
-        eprintln!("[kv-check] first={first} dense_next={dense_next} dense_max={} {:.3} b1_next={b1_next}", dm.0, dm.1);
+        let mut dense_tok = first;
+        let mut b1_tok = first;
+        for step in 0..2 {
+            let p = sess.n_past;
+            eng.set_tokens(p, &[dense_tok]);
+            eng.gen_reserve(p);
+            eng.ensure_batch(1);
+            let cb = eng.gpu.cmd();
+            eng.encode_prefill(&cb, p, 1, true, true);
+            cb.commit(); cb.waitUntilCompleted();
+            let dense_next = eng.token_at(p + 1);
+            sess.n_past += 1;
+            ks.next_tok = b1_tok;
+            let b1_logits = pool.step_single_logits(&mut ks);
+            let b1_next = match b1_logits {
+                Ok(v) => { let nan = v.iter().filter(|x| !x.is_finite()).count(); let m = v.iter().enumerate().filter(|(_,x)| x.is_finite()).max_by(|a,b| a.1.partial_cmp(b.1).unwrap()); match m { Some(m) => format!("{} max {:.3} nan {}", m.0, m.1, nan), None => format!("all nan {}", nan) } }
+                Err(e) => format!("ERR {e}"),
+            };
+            eprintln!("[kv-check] step{step} dense={dense_next} b1={b1_next}");
+            dense_tok = dense_next;
+            b1_tok = b1_next.split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
+        }
+        return;
     }
     let t0 = std::time::Instant::now();
     let mut tok = first;

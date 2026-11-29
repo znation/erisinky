@@ -473,6 +473,9 @@ struct OptArena {
     b1_fout: u32,
     b1_logits: u32,
     b1_amax: u32,
+    b1_wo_y: u32,
+    dbg: u32,
+    dbg_q: u32, dbg_a: u32, dbg_mid: u32, dbg_x: u32,
     max_split: usize,
     end: u32,
 }
@@ -502,8 +505,8 @@ impl OptArena {
         for i in 0..4 { d.gh[i] = take(&mut oa, cap * 32); }
         for i in 0..3 { d.xh[i] = take(&mut oa, cap * E / 2); }
         for i in 0..3 { d.b1_cin[i] = take(&mut oa, E); }
-        d.q = take(&mut oa, cap * NH * HD / 2);
-        d.gate = take(&mut oa, cap * NH * HD / 2);
+        d.q = take(&mut oa, cap * NH * HD);
+        d.gate = take(&mut oa, cap * NH * HD);
         d.k = take(&mut oa, cap * NKV * HD);
         d.v = take(&mut oa, cap * NKV * HD);
         d.rel = take(&mut oa, cap * NH * NREL);
@@ -514,7 +517,7 @@ impl OptArena {
         d.qp = take(&mut oa, cap * NH * HD / 2);
         d.rp = take(&mut oa, cap * NH * NREL);
         d.part = take(&mut oa, cap * NH * d.max_split * (HD + 2));
-        d.agh = take(&mut oa, cap * NH * HD / 2);
+        d.agh = take(&mut oa, cap * NH * HD);
         d.wo_y = if need_chunk_y { take(&mut oa, cap * E) } else { 0 };
 
         // FFN / 6-class MoE phase (aliases attention scratch)
@@ -527,6 +530,7 @@ impl OptArena {
         d.rlog = take(&mut of, cap * NEXP);
         d.sel = take(&mut of, cap * 16);
         d.b1_act = take(&mut of, TOPK * FF);
+        d.b1_wo_y = take(&mut of, E);
         d.perm = take(&mut of, cap * TOPK);
         d.inv = take(&mut of, cap * TOPK);
         d.aw = take(&mut of, cap * TOPK);
@@ -559,6 +563,13 @@ impl OptArena {
         d.b1_amax = take(&mut ol_b1, 2 * 256);
 
         d.end = oa.max(of).max(ol).max(ol_b1);
+        let mut od = d.end;
+        d.dbg = take(&mut od, N_PHYS * E);
+        d.dbg_q = take(&mut od, NH * HD);
+        d.dbg_a = take(&mut od, NH * HD);
+        d.dbg_mid = take(&mut od, E);
+        d.dbg_x = take(&mut od, E);
+        d.end = od;
         d
     }
     #[inline]
@@ -589,6 +600,9 @@ impl MoeRouteCfg {
         Self { use_6class: true, c_dir_max: 8, c_sg1_max: 16, c_sg2_max: 32, use_dyn8: true, use_hcs }
     }
 }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DbgCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
 
 #[inline]
 fn enc_go<T>(eng: &Engine, e: &Enc, skip: u32, cls: u32, pso: &str, args: &T, grid: (usize, usize, usize), tg: usize) {
@@ -2343,7 +2357,7 @@ impl<'a> Kv256kPool<'a> {
         let act = mem.try_alloc(&eng.gpu, da.end as usize * 4, "kv256k_act")?;
 
         // 2. FP16 CS_POOL (half!) + 16 KiB static per-head DC key mean buffer
-        let cs_bytes = cfg.max_active_batch * CS_SEQ_ELEMS * 2;
+        let cs_bytes = cfg.max_active_batch * CS_SEQ_ELEMS * 4;
         let cs_pool_hcs = mem.try_alloc(&eng.gpu, cs_bytes, "kv256k_cs_hcs")?;
         let k_dc_mean = mem.try_alloc(&eng.gpu, N_FULL * NKV * HD * 2, "kv256k_dc_mean")?;
         unsafe { std::ptr::write_bytes(k_dc_mean.contents().as_ptr() as *mut u8, 0, k_dc_mean.length()); }
@@ -4393,8 +4407,17 @@ impl<'a> Kv256kPool<'a> {
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
 
+        let seq_cs_cpu = unsafe { *(self.meta[meta_idx].contents().as_ptr() as *const u32).add(ml.seq_cs as usize) };
+        let p0_cpu = max_pos as u32;
         let run_layer_mv = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]| -> usize {
             let l = &self.eng.layers[ip];
+            let dbg_stage = std::env::var("KV_DBG_STAGE").is_ok() && ip == 0;
+            let cp = |src: u32, dst: u32, n: usize| {
+                if dbg_stage {
+                    let a = DbgCopyArgs { src, dst, n: n as u32, pad: 0 };
+                    enc_go(self.eng, e, 0, C_EMBED, "k_dbg_copy", &a, (n.div_ceil(1024), 1, 1), 1024);
+                }
+            };
             let ctl = msg.map(|_| &self.eng.loops[ip - LOOP_START]);
 
             // 1. Attention inputs: depth mix (+ loop controllers via k_mv + k_ctrl_apply)
@@ -4433,6 +4456,7 @@ impl<'a> Kv256kPool<'a> {
                 xin = if l.swa { [da.inp[0]; 3] } else { [da.inp[0], da.inp[1], da.inp[2]] };
             }
 
+            cp(xin[0], da.dbg_x, E);
             // 2. QKV projections via streaming k_mv (wq & wgate write half directly via epi = 2)
             let sq = Engine::seg(&l.wq, xin[0], da.q);
             let sg = Engine::seg(&l.wgate, xin[0], da.gate);
@@ -4449,6 +4473,7 @@ impl<'a> Kv256kPool<'a> {
                 segs.push(Engine::seg(vp, xin[2], da.vdyn));
             }
             enc_mv(self.eng, e, skip, C_QKV, &segs);
+            cp(da.q, da.dbg_q, NH * HD);
 
             // 3. Attention (100% identical Tiered-SWA / legacy paged SWA / Sparse-WHT + DC-mean + FP16 CS)
             let (is_swa, slot_idx) = self.eng.slot_kind[slot];
@@ -4552,6 +4577,7 @@ impl<'a> Kv256kPool<'a> {
                 enc_go(self.eng, e, skip, C_WOPOST, "k_attn_sparse_wht_b", &sa, (NKV, 1, 1), 128);
             }
 
+            cp(da.agh, da.dbg_a, NH * HD);
             // 4. wo streaming Q4_K matvec (reads half agh directly) + fused FP16 CS branch-2 ring post-conv + residual
             debug_assert_eq!(l.wo.ty, crate::gguf::T_Q4_K);
             let block_start = ip % BLOCK == 0;
@@ -4564,7 +4590,21 @@ impl<'a> Kv256kPool<'a> {
                 layer_slot: slot as u32, max_batch: self.cfg.max_active_batch as u32, convw_t_off: l.attn_post_conv_t,
                 b: 1, seq_cs_off: ml.seq_cs, seq_pos_off: ml.seq_pos,
             };
-            enc_go(self.eng, e, skip, C_WO, "k_wo_mv_hcs", &wo, (l.wo.rows.div_ceil(8) as usize, 1, 1), 128);
+            enc_mv(self.eng, e, skip, C_WO, &[Engine::seg(&l.wo, da.agh, da.b1_wo_y)]);
+            let cv = ChunkConvHcsArgs {
+                y_off: da.b1_wo_y, ldy: E as u32, res_off: da.vec(cur_v), out_off: da.vec(mid),
+                layer_slot: slot as u32, branch: 2, max_batch: self.cfg.max_active_batch as u32,
+                convw_t_off: l.attn_post_conv_t, has_res: (!block_start) as u32,
+                seq_cs: seq_cs_cpu, p0: p0_cpu, t: 1,
+            };
+            enc_go(self.eng, e, skip, C_WO, "k_postconv_hcs_chunk", &cv, (E.div_ceil(256), 1, 1), 256);
+            let sh = StateHcsArgs {
+                x_off: da.b1_wo_y, ldx: E as u32, layer_slot: slot as u32, branch: 2,
+                max_batch: self.cfg.max_active_batch as u32, nch: E as u32, seq_cs: seq_cs_cpu, p0: p0_cpu, t: 1,
+                pad0: 0, pad1: 0, pad2: 0,
+            };
+            enc_go(self.eng, e, skip, C_WO, "k_state_upd_hcs", &sh, (E.div_ceil(256), 1, 1), 256);
+            cp(da.vec(mid), da.dbg_mid, E);
             if block_start { blks.push(cur_v); }
 
             // 5. FFN input mix (+ loop control) -> normalized fp32 x_off
@@ -4626,6 +4666,10 @@ impl<'a> Kv256kPool<'a> {
                 pad0: 0, pad1: 0,
             };
             enc_go(self.eng, e, skip, C_DOWN, "k_moe_down_hcs", &dn, (E / 4, 1, 1), 64);
+            if std::env::var("KV_DBG_LAYER").is_ok() {
+                let a = DbgCopyArgs { src: da.vec(out), dst: da.dbg + (ip * E) as u32, n: E as u32, pad: 0 };
+                enc_go(self.eng, e, 0, C_EMBED, "k_dbg_copy", &a, (E.div_ceil(1024), 1, 1), 1024);
+            }
             out
         };
 
@@ -4688,6 +4732,48 @@ impl<'a> Kv256kPool<'a> {
         cb.waitUntilCompleted();
         self.unpin_pids(&pinned);
 
+        if std::env::var("KV_DBG_STAGE").is_ok() {
+            let a = self.act.contents().as_ptr() as *const f32;
+            for (name, off, n) in [("x", self.da.dbg_x, E), ("q", self.da.dbg_q, NH * HD), ("a", self.da.dbg_a, NH * HD), ("mid", self.da.dbg_mid, E)] {
+                let sl = unsafe { std::slice::from_raw_parts(a.add(off as usize), n) };
+                let bad = sl.iter().filter(|x| !x.is_finite()).count();
+                let mx = sl.iter().filter(|x| x.is_finite()).fold(0.0f32, |m, x| m.max(x.abs()));
+                eprintln!("[kv-stage] {name}: nonfinite={bad} maxabs={mx:.3} first={:?}", &sl[..4]);
+            }
+        }
+        if std::env::var("KV_DBG_CS").is_ok() {
+            let p = self.cs_pool_hcs.contents().as_ptr() as *const f32;
+            let n = N_SLOT * NCH * 3;
+            let sl = unsafe { std::slice::from_raw_parts(p, n) };
+            let bad = sl.iter().filter(|x| !x.is_finite()).count();
+            let mx = sl.iter().filter(|x| x.is_finite()).fold(0.0f32, |m, x| m.max(x.abs()));
+            eprintln!("[kv-cs] nonfinite={bad}/{n} maxabs={mx:.3}");
+            for slot in 0..N_SLOT {
+                let sz = 3 * NCH;
+                let sl = unsafe { std::slice::from_raw_parts(p.add(slot * sz), sz) };
+                let b = sl.iter().filter(|x| !x.is_finite()).count();
+                if b > 0 {
+                    let sb = slot * 3 * NCH;
+                    let dims = [NKV * HD, NKV * HD, E, E];
+                    let mut off = sb;
+                    for (br, &d) in dims.iter().enumerate() {
+                        let sl = unsafe { std::slice::from_raw_parts(p.add(off), 3 * d) };
+                        let bb = sl.iter().filter(|x| !x.is_finite()).count();
+                        eprintln!("[kv-cs] slot {slot} b{br}: {bb}/{}", 3 * d);
+                        off += 3 * d;
+                    }
+                }
+            }
+        }
+        if std::env::var("KV_DBG_LAYER").is_ok() {
+            let a = self.act.contents().as_ptr() as *const f32;
+            for ip in 0..N_PHYS {
+                let sl = unsafe { std::slice::from_raw_parts(a.add((self.da.dbg + (ip * E) as u32) as usize), E) };
+                let bad = sl.iter().filter(|x| !x.is_finite()).count();
+                let mx = sl.iter().filter(|x| x.is_finite()).fold(0.0f32, |m, x| m.max(x.abs()));
+                eprintln!("[kv-layer] {ip}: nonfinite={bad} maxabs={mx:.3} first={:?}", &sl[..4]);
+            }
+        }
         if std::env::var("KV_DBG").is_ok() {
             let a = self.act.contents().as_ptr() as *const f32;
             let chunk = |off: u32, n: usize, name: &str| unsafe {

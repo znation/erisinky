@@ -1087,3 +1087,9 @@ kernel void k_down_probe(device const uchar * W [[buffer(0)]], device const ucha
     down_rows<1>(eb, 0, a.row_bytes, a.type, 0, xv, 1.0f, acc);
     if (lane == 0) A[a.out_off] = acc[0];
 }
+
+
+struct DbgCopyArgs { uint src, dst, n, pad; };
+kernel void k_dbg_copy(device float * A [[buffer(2)]], constant DbgCopyArgs & a [[buffer(5)]], uint gid [[thread_position_in_grid]]) {
+    if (gid < a.n) A[a.dst + gid] = A[a.src + gid];
+}
