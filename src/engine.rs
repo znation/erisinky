@@ -382,6 +382,8 @@ pub struct Engine {
     pub stop: std::cell::Cell<usize>, done: std::cell::Cell<usize>, pub last_out: std::cell::Cell<usize>, pub last_mid: std::cell::Cell<usize>,
     pub max_ctx: usize,
     pub n_vocab: usize,
+    /// which loop layers run the third pass (`INK_PASS3_LAYERS`); passes 1 and 2 always run every loop layer
+    pub pass3: u32,
     eps: f32, log_alpha: f32, log_floor: f32, situ_beta: f32, situ_lbeta: f32, wscale: f32, pub softcap: f32,
 }
 
@@ -389,6 +391,37 @@ fn half_to_f32(h: u16) -> f32 { half::f16::from_bits(h).to_f32() }
 
 fn slot_of(pass: usize, ip: usize) -> usize {
     if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
+}
+
+/// Does loop layer `ip` run in `pass`? Passes 1 and 2 always do; the third only when `INK_PASS3_LAYERS` selects it.
+fn runs_pass(pass: usize, ip: usize, pass3: u32) -> bool { pass < 2 || pass3 & (1 << ip) != 0 }
+
+fn pass3_mask_all() -> u32 { ((1u32 << LOOP_END) - 1) & !((1u32 << LOOP_START) - 1) }
+
+/// Loop layers that run the third pass, from `INK_PASS3_LAYERS`: `all` (default), `none`, or a comma-separated list of
+/// physical layer ids (6..17) and/or `0x`-prefixed hex masks OR'd together, e.g. `6,7,8` or `0x00ffff` or `6,0x3c00`.
+/// A layer that does not run the third pass passes its input through unchanged (a block-start layer still records the
+/// block input, so the depth-mix indices of the later layers are the same). Passes 1 and 2 always run every layer.
+fn pass3_mask() -> u32 {
+    let all = pass3_mask_all();
+    let v = match std::env::var("INK_PASS3_LAYERS") { Ok(v) => v.trim().to_string(), Err(_) => return all };
+    if v.is_empty() || v.eq_ignore_ascii_case("none") { return 0; }
+    if v.eq_ignore_ascii_case("all") { return all; }
+    let mut m = 0u32;
+    for part in v.split(',') {
+        let p = part.trim();
+        if p.is_empty() { continue; }
+        let bad = || -> ! { panic!("INK_PASS3_LAYERS: `{p}` is not a loop layer ({LOOP_START}..{LOOP_END}) or a 0x bitmask") };
+        if let Some(h) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            m |= u32::from_str_radix(h, 16).unwrap_or_else(|_| bad());
+        } else {
+            let ip: usize = p.parse().unwrap_or_else(|_| bad());
+            if !(LOOP_START..LOOP_END).contains(&ip) { bad(); }
+            m |= 1 << ip;
+        }
+    }
+    assert!(m & !all == 0, "INK_PASS3_LAYERS selects a layer outside the loop ({LOOP_START}..{LOOP_END})");
+    m
 }
 
 impl Engine {
@@ -577,7 +610,7 @@ impl Engine {
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
-            max_ctx, n_vocab,
+            max_ctx, n_vocab, pass3: pass3_mask(),
         };
         let mut eng = eng;
         eng.ensure_batch(64);
@@ -588,6 +621,10 @@ impl Engine {
             eng.hgemm = false;
         }
         if !eng.hgemm { eng.sep_topk = true; }
+        if eng.pass3 != pass3_mask_all() {
+            let on: Vec<String> = (LOOP_START..LOOP_END).filter(|&ip| eng.pass3 & (1 << ip) != 0).map(|ip| ip.to_string()).collect();
+            eprintln!("[inkling] third loop pass on layers [{}] of {LOOP_START}..{LOOP_END} (INK_PASS3_LAYERS)", on.join(","));
+        }
         if std::env::var("INK_FORCE_HGEMM").is_ok() { eng.hgemm = true; eprintln!("[inkling] hgemm forced on"); }
         if std::env::var("INK_NO_WARM").is_err() {
             if eng.wsplit < eng.g.map_len {
@@ -939,7 +976,7 @@ impl Engine {
         let (mut plan, mut execs) = (Vec::new(), Vec::new());
         let (mut round, mut room) = (0usize, half_recs);
         let mut order: Vec<usize> = (0..LOOP_START).collect();
-        for pass in 0..N_PASS { for ip in LOOP_START..LOOP_END { order.push(slot_of(pass, ip)); } }
+        for pass in 0..N_PASS { for ip in LOOP_START..LOOP_END { if runs_pass(pass, ip, self.pass3) { order.push(slot_of(pass, ip)); } } }
         order.extend(LOOP_END..N_PHYS);
         for (exec, &slot) in order.iter().enumerate() {
             let (swa, i) = self.slot_kind[slot];
@@ -2239,6 +2276,10 @@ impl Engine {
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
+                if !runs_pass(pass, ip, self.pass3) {
+                    if ip % BLOCK == 0 { blocks.push(cur); }
+                    continue;
+                }
                 cur = self.layer(cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
@@ -2568,6 +2609,10 @@ impl Engine {
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
+                if !runs_pass(pass, ip, self.pass3) {
+                    if ip % BLOCK == 0 { blocks.push(cur); }
+                    continue;
+                }
                 cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);

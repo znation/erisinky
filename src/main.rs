@@ -238,12 +238,19 @@ fn check(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     let toks: Vec<u32> = std::fs::read_to_string(format!("{}.tokens", o.reference)).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
-    let raw = std::fs::read(format!("{}.logits", o.reference)).unwrap();
     let nv = eng.n_vocab;
-    let reflog: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    // no `.logits` file: just dump our own (INK_LOGITS_OUT) instead of comparing
+    let reflog: Vec<f32> = match std::fs::read(format!("{}.logits", o.reference)) {
+        Ok(raw) => raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+        Err(_) => Vec::new(),
+    };
     // the dump may hold only the last positions (trimmed references): align it to the end of the token list
     assert!(reflog.len() % nv == 0 && reflog.len() <= toks.len() * nv);
-    let first_ref = toks.len() - reflog.len() / nv;
+    let first_ref = if reflog.is_empty() { toks.len() } else { toks.len() - reflog.len() / nv };
+    // dev: INK_LOGITS_OUT=path dumps the softcapped logits of every INK_LOGITS_EVERY-th position (raw f32, in order)
+    let dump = std::env::var("INK_LOGITS_OUT").ok();
+    let every = std::env::var("INK_LOGITS_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize).max(1);
+    let mut dumped: Vec<f32> = Vec::new();
     eng.reset();
     eng.set_tokens(0, &toks);
     // --pf N: prefill the first N tokens as one batch, then decode the rest one by one
@@ -290,6 +297,7 @@ fn check(o: &Opts) {
         }
         let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
         for x in eng.logits() { bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
+        if dump.is_some() && pos % every == 0 { dumped.extend_from_slice(&lg); }
         if pos < first_ref { continue; }
         let r = &reflog[(pos - first_ref) * nv..(pos - first_ref + 1) * nv];
         let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
@@ -303,7 +311,13 @@ fn check(o: &Opts) {
         worst = worst.max(kl);
         println!("pos {pos:3} tok {:6} argmax ours {a1:6} ref {a2:6} {} maxdiff {maxdiff:.4} KL {kl:.6}", toks[pos], if a1 == a2 { "OK " } else { "XX " });
     }
-    println!("argmax agreement {agree}/{} worst KL {worst:.6}", toks.len() - first_ref.max(pf.saturating_sub(1)));
+    if !reflog.is_empty() { println!("argmax agreement {agree}/{} worst KL {worst:.6}", toks.len() - first_ref.max(pf.saturating_sub(1))); }
+    if let Some(p) = &dump {
+        let mut bytes = Vec::with_capacity(dumped.len() * 4);
+        for x in &dumped { bytes.extend_from_slice(&x.to_le_bytes()); }
+        std::fs::write(p, &bytes).unwrap();
+        eprintln!("wrote {} positions x {nv} logits to {p}", dumped.len() / nv);
+    }
     eprintln!("logit bits hash {bits_hash:016x}");
     if eng.tier_on() {
         let (n, (rb, rt)) = (toks.len(), eng.tier_io());
