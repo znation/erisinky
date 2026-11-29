@@ -1,8 +1,9 @@
 use inkling::batch::{self, BatchEngine, SampleCfg};
 use inkling::engine::{self, Engine};
-use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
+use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
+use inkling::server;
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
@@ -20,7 +21,7 @@ commands:
   chat              interactive multi-turn chat (KV cache reused across turns)
   run -p TEXT       one prompt, streamed
   multistream       run 7-channel Multi-Stream inference with an .imsa adapter (-a PATH -p TEXT)
-  serve             launch interactive 7-channel Multi-Stream WebUI (--adapter PATH --port 8765)
+  serve             OpenAI-compatible HTTP server (--host H --port P --alias NAME --lanes N --cache-mib M)
   persona-serve     launch single-stream Dual-Persona (Eris <-> Ziz) Option B LoRA Chat WebUI
   persona-check     verify Option B Dual-Persona prefill/decode parity and sample speed
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
@@ -31,10 +32,15 @@ commands:
 
 options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
-  -a, --adapter PATH  .imsa Multi-Stream adapter file (multistream/serve)
-  --port N          HTTP port for WebUI (serve, default 8765)
+  -a, --adapter PATH  .imsa Multi-Stream adapter file (multistream)
+  --port N          HTTP port (serve; default 8765)
+  --lanes N         sequences decoded together in batched steps (serve; default 1)
+  --alias NAME      model name announced by serve (repeatable; default Inkling-2-Mini)
+  --cache-mib N     conversation KV cache for serve (default 8192)
+  --host H          bind address for serve (default 127.0.0.1)
+  --default-effort E  reasoning effort for serve requests without one (default high)
   --ticks N         max ticks for multistream CLI (default 96)
-  --max-kv N        max non-silent KV keys for multistream/serve (default 4096)
+  --max-kv N        max non-silent KV keys for multistream (default 4096)
   --silence-penalty F  logit penalty subtracted from <|silence|> (default 0.0)
   --interrupt TEXT  schedule a mid-stream user_input interrupt (multistream CLI)
   --interrupt-at T  tick to inject --interrupt (default 14)
@@ -64,6 +70,7 @@ struct Opts {
     batch: String, prompts_file: String, shared: bool, independent: bool, max_mem: Option<f64>,
     adapter: String, adapter_set: bool, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
+    host: String, aliases: Vec<String>, lanes: usize, cache_mib: usize, default_effort: String, ctx_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize,
 }
@@ -78,6 +85,7 @@ fn parse() -> (String, Opts) {
                        batch: "64".into(), prompts_file: String::new(), shared: false, independent: false, max_mem: None,
                        adapter: DEFAULT_ADAPTER.into(), adapter_set: false, port: 8765, ticks: 96, max_kv: 4096, silence_penalty: 0.0,
                        interrupt: String::new(), interrupt_at: 14, peer_kv: String::new(), temp_set: false,
+                       host: "127.0.0.1".into(), aliases: Vec::new(), lanes: 1, cache_mib: 8192, default_effort: "high".into(), ctx_set: false,
                        eris: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/eris/pass3_think/adapter_final.ilora".into(),
                        ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
@@ -111,7 +119,12 @@ fn parse() -> (String, Opts) {
             "--independent" => o.independent = true,
             "--max-mem" => o.max_mem = Some(v().parse().expect("max-mem GiB")),
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
-            "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
+            "-c" | "--ctx" => { o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64; o.ctx_set = true; }
+            "--host" => o.host = v(),
+            "--alias" => o.aliases.push(v()),
+            "--lanes" => o.lanes = v().parse().expect("lanes"),
+            "--cache-mib" => o.cache_mib = v().parse().expect("cache-mib"),
+            "--default-effort" => o.default_effort = v(),
             "--raw" => o.raw = true,
             "--kv8" => engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed),
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
@@ -680,7 +693,15 @@ fn main() {
         "run" => run(&o),
         "chat" => chat(&o),
         "multistream" => run_multistream(&o),
-        "serve" => run_serve(&o),
+        "serve" => server::serve(server::ServeOpts {
+            model: o.model.clone(), ctx: if o.ctx_set { o.ctx } else { 131072 }, host: o.host.clone(), port: o.port,
+            aliases: if o.aliases.is_empty() { vec!["Inkling-2-Mini".into()] } else { o.aliases.clone() },
+            default_effort: Some(o.default_effort.clone()), cache_mib: o.cache_mib, top_k: 128, lanes: o.lanes,
+        }),
+        "render" => {
+            let req: serde_json::Value = serde_json::from_str(&o.prompt).expect("request JSON");
+            match server::render(&req, Some(o.default_effort.as_str())) { Ok(p) => print!("{p}"), Err(e) => { eprintln!("{e}"); std::process::exit(1) } }
+        }
         "persona-serve" => persona::run_persona_serve(&o.model, &o.eris, &o.ziz, &o.webui, &o.contexts, o.port, o.ctx),
         "persona-check" => persona::run_persona_check(&o.model, &o.eris, &o.ziz, o.ctx),
         "bench" => bench(&o),
@@ -1091,16 +1112,4 @@ fn run_multistream(o: &Opts) {
         ms.kv_ticks.len(),
         ms.mem_bytes() as f64 / (1 << 20) as f64
     );
-}
-
-fn run_serve(o: &Opts) {
-    let eng = Engine::load(&o.model, 64);
-    let tk = Tokenizer::load(&eng.g);
-    let temp = if o.temp_set { o.temp } else { 0.4 };
-    let path = if std::path::Path::new(&o.adapter).exists() {
-        o.adapter.as_str()
-    } else {
-        "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/sft_adapter_v3_best.imsa"
-    };
-    webui::run_server(&eng, tk, path, o.port, o.max_kv, temp, o.seed);
 }
