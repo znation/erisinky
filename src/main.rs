@@ -502,6 +502,67 @@ fn routes(o: &Opts) {
     std::fs::write(&o.reference, out).unwrap();
 }
 
+/// dev: compare the batched verify prefill's per-row argmax against sequential single-token
+/// decodes on the SAME continuation. Isolates which verify rows diverge from greedy (M8).
+fn vdiag(o: &Opts) {
+    use inkling::draft::{DE, VPAD};
+    let mk = |tag: &str| {
+        let eng = Engine::load(&o.model, o.ctx);
+        eng.reserve(o.ctx, false);
+        eng.ensure_batch(64);
+        let tk = Tokenizer::load(&eng.g);
+        let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+        let toks = tk.encode(&text, true);
+        eng.set_tokens(0, &toks);
+        (eng, tk, toks)
+    };
+    let (ea, _tka, toks) = mk("a");
+    let len = toks.len();
+    // sequential baseline: g_i = token at position len+i (greedy continuation)
+    let cb = ea.gpu.cmd();
+    ea.encode_prefill(&cb, 0, len, false, false);
+    cb.commit(); cb.waitUntilCompleted();
+    let mut g = vec![0u32; 9];
+    for i in 0..9 {
+        ea.gen_reserve(len - 1 + i);
+        ea.step(len - 1 + i, true, true).waitUntilCompleted();
+        g[i] = ea.token_at(len + i);
+    }
+    // batched verify on a same-state engine: batch [last, g0..g7] at positions len-1..len+7
+    let (eb, _tkb, _) = mk("b");
+    *eb.vlog.borrow_mut() = Some(eb.gpu.buffer((8 * VPAD + 8 * DE) * 4));
+    let mut batch = vec![toks[len - 1]];
+    batch.extend_from_slice(&g[..7]);
+    eb.set_tokens(len - 1, &batch);
+    eb.reserve(len + 12, true);
+    let cb = eb.gpu.cmd();
+    eb.encode_prefill_verify(&cb, len - 1, 8);
+    cb.commit(); cb.waitUntilCompleted();
+    let seq = format!("seq : {}", g.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "));
+    let ver = format!("vrfy: {}", (0..8).map(|i| eb.token_at(len + i).to_string()).collect::<Vec<_>>().join(", "));
+    println!("{seq}");
+    println!("{ver}");
+    for i in 0..8 {
+        let m = if eb.token_at(len + i) == g[i] { "  ok" } else { "DIFF" };
+        if m == "DIFF" { println!("  row {i} (pos {}) seq {} vs verify {}", len + i, g[i], eb.token_at(len + i)); }
+    }
+    // read back the vlog rows: t logits rows ([i*vp]) then t hidden rows ([t*vp + i*E])
+    let vb = eb.vlog.borrow().clone();
+    if let Some(vlog) = vb {
+        let vp = VPAD;
+        let e = 2304usize;
+        let c = vlog.contents().as_ptr() as *const f32;
+        let v = |base: usize, n: usize| unsafe { std::slice::from_raw_parts(c.add(base), n) };
+        let fmt = |s: &[f32]| s.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>().join(",");
+        println!("logits row0 [0..8]      : {}", fmt(v(0 * vp, 8)));
+        println!("logits row1 [0..8]      : {}", fmt(v(1 * vp, 8)));
+        println!("logits row2 [0..8]      : {}", fmt(v(2 * vp, 8)));
+        println!("hidden row1 [0..8]      : {}", fmt(v(8 * vp + e, 8)));
+        println!("hidden row1 sum[..64]   : {:.1}", v(8 * vp + e, 64).iter().sum::<f32>());
+        println!("hidden row0 sum[..64]   : {:.1}", v(8 * vp, 64).iter().sum::<f32>());
+    }
+}
+
 /// dev: dump a GGUF's kv + tensor metadata through the engine's own parser (python reads it to
 /// build the draft trainer / converter). Uses --draft PATH if given, else -m.
 fn gvmeta(o: &Opts) {
@@ -616,6 +677,7 @@ fn main() {
         "routes" => routes(&o),
         "tapsdump" => tapsdump(&o),
         "gvmeta" => gvmeta(&o),
+        "vdiag" => vdiag(&o),
         "vcost" => vcost(&o),
         "prof_pf" => prof_pf(&o),
         "kmoe" => {
