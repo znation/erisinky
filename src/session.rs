@@ -292,6 +292,79 @@ impl<'a> Session<'a> {
             self.stats.gen_time += t0.elapsed();
             return n;
         }
+        // INK_SPEC2: n-gram speculation with a two-token verifier shaped like decode (two rows of one sequence through the
+        // two-row decode kernels). A check consumes the committed token plus one n-gram draft; if the model's next token
+        // is the draft, the check emits two tokens (the draft and the one after it), otherwise it emits one and rolls the
+        // conv state back. Exact: the verifier computes the same logits as two ordinary decode steps, so the emitted
+        // tokens equal the greedy baseline. Default off.
+        if sampler.greedy() && std::env::var("INK_SPEC2").is_ok() {
+            let eos = self.tk.eos;
+            let log = std::env::var("INK_DRAFT_LOG").is_ok();
+            let no_draft = std::env::var("INK_NO_DRAFT").is_ok();
+            let (mut checks, mut hits) = (0usize, 0usize);
+            let mut n = 1usize;
+            // true when the loop stops right after a check whose last emitted token the verifier already consumed
+            let mut consumed_last = false;
+            self.hist.push(tok);
+            let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 3;
+            while !stop {
+                if self.ctx_left() < 3 { break; }
+                let draft = if no_draft { None } else { ngram_draft(&self.hist, 1).first().copied() };
+                if let Some(d) = draft {
+                    // two-token check: row 0 consumes `tok` at n_past, row 1 the draft at n_past + 1
+                    eng.set_tokens(self.n_past, &[tok, d]);
+                    eng.gen_reserve(self.n_past + 1);
+                    let cb = eng.gpu.cmd();
+                    eng.encode_cs_backup(&cb, 0);
+                    eng.encode_verify2(&cb, [self.n_past, self.n_past + 1], true);
+                    cb.commit(); cb.waitUntilCompleted();
+                    let a1 = eng.token_at(self.n_past + 1);
+                    checks += 1;
+                    if a1 == d {
+                        // the draft is the model's own next token: emit it and the token the verifier produced after it
+                        hits += 1;
+                        let a2 = eng.token_at(self.n_past + 2);
+                        self.n_past += 2;
+                        self.hist.push(d); self.hist.push(a2);
+                        tok = a2;
+                        n += 1;
+                        if d == eos || !on_token(d) || n >= max { stop = true; consumed_last = true; }
+                        if !stop {
+                            n += 1;
+                            if a2 == eos || !on_token(a2) || n >= max || self.ctx_left() < 3 { stop = true; }
+                        }
+                    } else {
+                        // rejected: keep only the committed token's state, drop row 1's K/V (overwritten next check)
+                        eng.restore_cs_backup(0);
+                        self.n_past += 1;
+                        self.hist.push(a1);
+                        tok = a1;
+                        n += 1;
+                        if a1 == eos || !on_token(a1) || n >= max || self.ctx_left() < 3 { stop = true; }
+                    }
+                } else {
+                    // no draft available: an ordinary single step (the baseline kernel path)
+                    eng.set_tokens(self.n_past, &[tok]);
+                    eng.gen_reserve(self.n_past);
+                    eng.step(self.n_past, true, true).waitUntilCompleted();
+                    self.n_past += 1;
+                    tok = eng.token_at(self.n_past);
+                    self.hist.push(tok);
+                    n += 1;
+                    stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 3;
+                }
+            }
+            if log { eprintln!("[inkling] spec2 checks {checks} accepted {hits} ({:.2}/check) emitted {n}", if checks > 0 { hits as f64 / checks as f64 } else { 0.0 }); }
+            if let Ok(path) = std::env::var("INK_DUMP_HIST") {
+                let mut bytes = Vec::with_capacity(self.hist.len() * 4);
+                for t in &self.hist { bytes.extend_from_slice(&t.to_le_bytes()); }
+                std::fs::write(path, bytes).ok();
+            }
+            self.pending = if consumed_last { None } else { Some(tok) };
+            self.stats.gen_tokens += n;
+            self.stats.gen_time += t0.elapsed();
+            return n;
+        }
         let mut n = 1usize;
         let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
         if sampler.greedy() {

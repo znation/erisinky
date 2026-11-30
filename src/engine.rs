@@ -441,6 +441,8 @@ pub struct Engine {
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
     /// layers every key. Both buffers are sized to the context and grow with it.
     kv_swa: std::cell::RefCell<Buf>, kv_full: std::cell::RefCell<Buf>, cs_hist: Buf, swa_cap: std::cell::Cell<usize>, full_cap: std::cell::Cell<usize>,
+    /// INK_SPEC2: GPU copy of one sequence's conv state, taken before a two-token check so a rejected draft rolls back
+    cs_bak: RefCell<Option<Buf>>,
     /// per slot: (is sliding-window, index among the slots of its kind)
     slot_kind: Vec<(bool, usize)>,
     tier: Option<Tier>,
@@ -639,7 +641,10 @@ impl Engine {
         let pbuf = gpu.buffer_with(&pb.data);
 
         let max_split = MAX_SPLIT;
-        let ar = Arena::new(max_split, n_vocab_pad, nseq);
+        // the two-token verifier (INK_SPEC2) runs two rows of one sequence side by side: give the arena two rows even
+        // when the engine itself has a single sequence. Off by default, so the baseline allocation is unchanged.
+        let arows = if std::env::var("INK_SPEC2").is_ok() { nseq.max(2) } else { nseq };
+        let ar = Arena::new(max_split, n_vocab_pad, arows);
         let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096).min(max_ctx);
         assert!(chunk % 32 == 0 && chunk <= 4096);
         assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
@@ -687,7 +692,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, w2, wsplit, w2_map, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), cs, cs_cache, cs_hist, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), cs, cs_cache, cs_hist, cs_bak: RefCell::new(None), toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(), nseq, n_swa, n_full,
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
@@ -1366,6 +1371,28 @@ impl Engine {
         cb.commit();
         cb.waitUntilCompleted();
     }
+    /// INK_SPEC2: encode a GPU copy of sequence `seq`'s conv state into the rollback buffer. Encoded into `cb` ahead of
+    /// a two-token check, so a rejected draft can put the conv state back without a separate round trip.
+    pub fn encode_cs_backup(&self, cb: &CmdBuf, seq: usize) {
+        let per = self.cs.length() / self.nseq;
+        if self.cs_bak.borrow().is_none() { *self.cs_bak.borrow_mut() = Some(self.gpu.buffer(per)); }
+        let b = self.cs_bak.borrow();
+        let e = Enc::new(cb);
+        e.pso(&self.gpu.pso("k_cs_copy"));
+        e.buf(&self.cs, seq * per, 0);
+        e.buf(b.as_ref().unwrap(), 0, 1);
+        let n = (per / 4) as u32;
+        e.bytes(&n, 2);
+        e.dispatch(((per / 4).div_ceil(1024), 1, 1), 256);
+        e.end();
+    }
+    /// INK_SPEC2: put the conv state copied by `encode_cs_backup` back (used when a draft is rejected).
+    pub fn restore_cs_backup(&self, seq: usize) {
+        let per = self.cs.length() / self.nseq;
+        let b = self.cs_bak.borrow();
+        self.cs_copy(b.as_ref().expect("INK_SPEC2 conv-state backup"), 0, &self.cs, seq * per, per);
+    }
+
     /// Copy one sequence's current conv state out of the GPU buffer. The GPU must be idle.
     pub fn snapshot_cs_seq(&self, seq: usize) -> Vec<u8> {
         assert!(seq < self.nseq);
@@ -2795,10 +2822,29 @@ impl Engine {
         for &r in &seqs { assert!(r < self.nseq, "sequence {r} of {}", self.nseq); }
         for &p in &pos { assert!(p < self.kv_capacity(), "K/V capacity: call reserve() first"); }
         let mut cx = Cx { e: Enc::new(cb), cb: None };
-        self.encode_step2_cx(&mut cx, seqs, pos, logits, argmax);
+        self.encode_step2_cx(&mut cx, seqs, pos, logits, argmax, false);
         cx.e.end();
     }
-    fn encode_step2_cx(&self, cx: &mut Cx, seqs: [usize; 2], pos: [usize; 2], logits: bool, argmax: bool) {
+
+    /// Verify a two-token speculative check of one sequence: row 0 consumes the committed token at `pos[0]`, row 1 the
+    /// candidate draft at `pos[1] = pos[0] + 1`. The rows run through the decode-shaped two-row kernels, so every dense
+    /// weight is read once for both tokens, while the causal dependency (row 1's attention sees row 0's key) is kept by
+    /// serialising the two rows' K/V prep and attention. Logits and argmax go to the verification slots: row 0's argmax
+    /// (the model's next token) lands at `pos[0] + 1`, row 1's (the token after the draft) at `pos[1] + 1`.
+    /// The caller must set `toks[pos[0]]` and `toks[pos[1]]` first and reserve `pos[1] + 2` positions.
+    pub fn encode_verify2(&self, cb: &CmdBuf, pos: [usize; 2], argmax: bool) {
+        assert!(!self.tier_on(), "two-token verify: no disk tier");
+        assert!(self.prune.borrow().is_none(), "two-token verify: no key pruning");
+        assert!(std::env::var("INK_NO_QATTN_DEC").is_err(), "two-token verify: the single-query attention path only");
+        assert!(self.ar.rows >= 2, "INK_SPEC2 needs a two-row decode arena");
+        assert_eq!(pos[1], pos[0] + 1, "the two verified tokens are consecutive");
+        for &p in &pos { assert!(p < self.kv_capacity(), "K/V capacity: call reserve() first"); }
+        let mut cx = Cx { e: Enc::new(cb), cb: None };
+        self.encode_step2_cx(&mut cx, [0, 0], pos, true, argmax, true);
+        cx.e.end();
+    }
+
+    fn encode_step2_cx(&self, cx: &mut Cx, seqs: [usize; 2], pos: [usize; 2], logits: bool, argmax: bool, vfy: bool) {
         let e = &cx.e;
         self.bind(e);
         let ar = self.ar;
@@ -2812,7 +2858,7 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer2(cx, &seqs, &pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in 0..LOOP_START { cur = self.layer2(cx, &seqs, &pos, ip, ip, cur, &mut blocks, None, &mut va, &[], vfy); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
@@ -2821,10 +2867,10 @@ impl Engine {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END { cur = self.layer2(cx, &seqs, &pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned); }
+            for ip in LOOP_START..LOOP_END { cur = self.layer2(cx, &seqs, &pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, vfy); }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
         }
-        for ip in LOOP_END..N_PHYS { cur = self.layer2(cx, &seqs, &pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in LOOP_END..N_PHYS { cur = self.layer2(cx, &seqs, &pos, ip, ip, cur, &mut blocks, None, &mut va, &[], vfy); }
         let e = &cx.e;
         if logits {
             let mut st = blocks.clone(); st.push(cur);
@@ -2833,13 +2879,16 @@ impl Engine {
                 let j = self.mix_job_off(&self.st_r(&st, r), self.output_res_query as i32, 1, &[a.fout], &[self.output_norm as i32], 0);
                 self.mix(e, C_OMIX, &[j]);
             }
-            let so = Self::seg2(&self.output, ar.row(0).fout, ar.row(1).fout, self.logits_off(seqs[0]), self.logits_off(seqs[1]));
+            // a verify check writes two logits rows of the same sequence, so they cannot share a per-sequence slot
+            let (lo0, lo1) = if vfy { (ar.slogits, ar.slogits + ar.vocab_pad as u32) } else { (self.logits_off(seqs[0]), self.logits_off(seqs[1])) };
+            let so = Self::seg2(&self.output, ar.row(0).fout, ar.row(1).fout, lo0, lo1);
             self.mv2(e, C_LMHEAD, &[so]);
         }
         if logits && argmax {
             let nparts = 128u32;
             for r in 0..2 {
-                let am = ArgmaxArgs { logits_off: self.logits_off(seqs[r]), n: self.n_vocab as u32, part_off: ar.row(r).amax, nparts,
+                let (lo, po) = if vfy { (ar.slogits + (r * ar.vocab_pad) as u32, ar.samax + (r * 2 * nparts as usize) as u32) } else { (self.logits_off(seqs[r]), ar.row(r).amax) };
+                let am = ArgmaxArgs { logits_off: lo, n: self.n_vocab as u32, part_off: po, nparts,
                                       out_index: self.tok_index(seqs[r], pos[r] + 1) as u32, pad: [0; 3] };
                 self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
                 self.go(e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
@@ -2850,7 +2899,7 @@ impl Engine {
     /// one layer of a two-sequence step
     #[allow(clippy::too_many_arguments)]
     fn layer2(&self, cx: &mut Cx, seqs: &[usize; 2], pos: &[usize; 2], slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
-              msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]) -> usize {
+              msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], vfy: bool) -> usize {
         if self.done.get() >= self.stop.get() { return cur; }
         self.done.set(self.done.get() + 1);
         let e = &cx.e;
@@ -2932,19 +2981,29 @@ impl Engine {
                 cap, k_base: kb, v_base: vb, qp_off: a.q1q, rp_off: a.q1r, sink_off: a.sink, part_off: a.part,
                 relbias_w: l.rel_bias, kps: kps as u32, nsplit: ns[r] as u32, sp0: 0, kpos0: 0, ..Default::default()
             };
-        }
-        if std::env::var("INK_DUO_ATTN1").is_ok() {
-            for r in 0..2 {
+            // Verify: row 1's attention must see row 0's key at pos[0], and row 0's attention must not see row 1's key.
+            // Serialise the rows: row 0's K/V prep + attention finish before row 1 writes its ring slot (which, in a
+            // sliding-window layer at the window boundary, is the slot row 0's window still reads).
+            if vfy {
                 self.go(e, C_ATTN, "k_attn_q1", &qa[r], (ns[r], NKV, 1), 128);
-                let ca = CombineArgs { part_off: a[r].part, nsplit: ns[r] as u32, gate_off: a[r].gate, out_off: a[r].attn_g, sink_off: a[r].sink };
+                let ca = CombineArgs { part_off: a.part, nsplit: ns[r] as u32, gate_off: a.gate, out_off: a.attn_g, sink_off: a.sink };
                 self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
             }
-        } else {
-            let maxn = ns[0].max(ns[1]);
-            self.go(e, C_ATTN, "k_attn_q1_2", &QAttn2Args { q: qa }, (maxn, NKV, 2), 128);
-            let ca = Combine2Args { r: [CombineArgs { part_off: a[0].part, nsplit: ns[0] as u32, gate_off: a[0].gate, out_off: a[0].attn_g, sink_off: a[0].sink },
-                                             CombineArgs { part_off: a[1].part, nsplit: ns[1] as u32, gate_off: a[1].gate, out_off: a[1].attn_g, sink_off: a[1].sink }] };
-            self.go(e, C_COMB, "k_attn_combine2", &ca, (NH, 2, 1), 128);
+        }
+        if !vfy {
+            if std::env::var("INK_DUO_ATTN1").is_ok() {
+                for r in 0..2 {
+                    self.go(e, C_ATTN, "k_attn_q1", &qa[r], (ns[r], NKV, 1), 128);
+                    let ca = CombineArgs { part_off: a[r].part, nsplit: ns[r] as u32, gate_off: a[r].gate, out_off: a[r].attn_g, sink_off: a[r].sink };
+                    self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
+                }
+            } else {
+                let maxn = ns[0].max(ns[1]);
+                self.go(e, C_ATTN, "k_attn_q1_2", &QAttn2Args { q: qa }, (maxn, NKV, 2), 128);
+                let ca = Combine2Args { r: [CombineArgs { part_off: a[0].part, nsplit: ns[0] as u32, gate_off: a[0].gate, out_off: a[0].attn_g, sink_off: a[0].sink },
+                                                 CombineArgs { part_off: a[1].part, nsplit: ns[1] as u32, gate_off: a[1].gate, out_off: a[1].attn_g, sink_off: a[1].sink }] };
+                self.go(e, C_COMB, "k_attn_combine2", &ca, (NH, 2, 1), 128);
+            }
         }
         // ---- output projection + post-conv (+ residual): one weight read, per-row conv state in the epilogue
         let block_start = ip % BLOCK == 0;
