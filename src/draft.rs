@@ -476,6 +476,8 @@ pub struct Spec<'a> {
     pub gen: usize,
     pub n_draft: usize,          // draft tokens proposed
     pub n_acc: usize,            // draft tokens accepted
+    pub n_tok: usize,            // draft tokens compared (per-token metric, any position)
+    pub n_tok_match: usize,      // draft tokens that matched the target (per-token metric, like the training eval)
     pub n_rounds: usize,         // verify rounds
     pub draft_time: Duration,
     pub verify_time: Duration,
@@ -491,7 +493,7 @@ impl<'a> Spec<'a> {
         eng.taps_rows.set(64);
         let vlog = eng.gpu.buffer((8 * VPAD + 8 * DE + 512) * 4);
         *eng.vlog.borrow_mut() = Some(vlog);
-        Spec { eng, d, lane, n_past: 0, gen: 0, n_draft: 0, n_acc: 0, n_rounds: 0, draft_time: Duration::ZERO, verify_time: Duration::ZERO, gen_time: Duration::ZERO }
+        Spec { eng, d, lane, n_past: 0, gen: 0, n_draft: 0, n_acc: 0, n_tok: 0, n_tok_match: 0, n_rounds: 0, draft_time: Duration::ZERO, verify_time: Duration::ZERO, gen_time: Duration::ZERO }
     }
 
     fn lane_select(&self) { self.eng.select_lane(self.lane); }
@@ -586,6 +588,13 @@ impl<'a> Spec<'a> {
             while k < D { let pred = self.eng.token_at(pos0 + k); if ds[k] == pred && ds[k] != EOS { k += 1; } else { break; } }
         }
         let new_last = if k == 0 { anchor_pred } else { self.eng.token_at(pos0 + k) };
+        // per-token metric (like the training eval): every draft token vs the target's pick at its position,
+        // independent of the accepted prefix. Compare against the teacher-forced corpus acceptance.
+        for j in 0..D {
+            let tgt = if j == 0 { anchor_pred } else { self.eng.token_at(pos0 + j) };
+            if ds[j] == tgt { self.n_tok_match += 1; }
+            self.n_tok += 1;
+        }
         if std::env::var("INK_SPEC_DEBUG").is_ok() {
             let preds: Vec<u32> = (0..=D).map(|i| if i == 0 { anchor_pred } else { self.eng.token_at(pos0 + i) }).collect();
             eprintln!("[spec] round pos0={pos0} id_last={id_last} ds={ds:?} preds={preds:?} k={k} new_last={new_last}");

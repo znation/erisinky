@@ -275,6 +275,9 @@ fn spec(o: &Opts) {
              sp.n_acc, sp.n_draft, 100.0 * sp.n_acc as f64 / sp.n_draft as f64,
              sp.n_acc as f64 / sp.n_rounds as f64, sp.n_rounds,
              sp.draft_time.as_secs_f64() * 1e3 / sp.n_rounds as f64, sp.verify_time.as_secs_f64() * 1e3 / sp.n_rounds as f64);
+    if sp.n_tok > 0 {
+        println!("draft per-token match: {}/{} = {:.2}% (training-eval metric)", sp.n_tok_match, sp.n_tok, 100.0 * sp.n_tok_match as f64 / sp.n_tok as f64);
+    }
     let text_out: Vec<u8> = out.iter().flat_map(|&t| tk.decode_bytes(t)).collect();
     println!("---");
     println!("{}", String::from_utf8_lossy(&text_out));
