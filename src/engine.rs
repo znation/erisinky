@@ -1366,6 +1366,10 @@ impl Engine {
         true
     }
     pub fn token_at(&self, i: usize) -> u32 { self.token_at_lane(self.lane.get(), i) }
+    /// dev only (vdiag): raw read pointer into the activation arena
+    pub fn arena_ptr(&self) -> *const f32 {
+        unsafe { self.act.borrow().contents().as_ptr() as *const f32 }
+    }
     pub fn token_at_lane(&self, l: usize, i: usize) -> u32 {
         unsafe { *((self.toks.contents().as_ptr() as *const u8).add(l * self.toks_lane()) as *const i32).add(i) as u32 }
     }

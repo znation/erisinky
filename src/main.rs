@@ -509,39 +509,81 @@ fn vdiag(o: &Opts) {
     let mk = |tag: &str| {
         let eng = Engine::load(&o.model, o.ctx);
         eng.reserve(o.ctx, false);
-        eng.ensure_batch(64);
+        eng.ensure_batch(512);
         let tk = Tokenizer::load(&eng.g);
         let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
         let toks = tk.encode(&text, true);
         eng.set_tokens(0, &toks);
         (eng, tk, toks)
     };
-    let (ea, _tka, toks) = mk("a");
-    let len = toks.len();
-    // sequential baseline: g_i = token at position len+i (greedy continuation)
-    let cb = ea.gpu.cmd();
-    ea.encode_prefill(&cb, 0, len, false, false);
-    cb.commit(); cb.waitUntilCompleted();
+    let (ea, _tka, toks_ref) = mk("a");
+    let len = toks_ref.len();
+    let z0 = std::env::var("INK_P0ZERO").is_ok();
+    let toks: Vec<u32> = if z0 { toks_ref[..8].to_vec() } else { toks_ref.clone() };
+    let len = if z0 { 0usize } else { len };
+    let base: i64 = if z0 { 0 } else { len as i64 - 1 };
+    let P = |i: usize| (base + i as i64) as usize;
+    // sequential baseline: g_i = token at position base+i+1 (greedy continuation)
+    if !z0 {
+        let cb = ea.gpu.cmd();
+        ea.encode_prefill(&cb, 0, len, false, false);
+        cb.commit(); cb.waitUntilCompleted();
+    }
     let mut g = vec![0u32; 9];
+    let mut seq_hidden: Vec<Vec<f32>> = Vec::new();
+    let mut seq_logits: Vec<(f32, f32, f32)> = Vec::new();   // (top1, top2, span) per decoded position
     for i in 0..9 {
-        ea.gen_reserve(len - 1 + i);
-        ea.step(len - 1 + i, true, true).waitUntilCompleted();
-        g[i] = ea.token_at(len + i);
+        ea.gen_reserve(P(i));
+        ea.step(P(i), true, true).waitUntilCompleted();
+        g[i] = ea.token_at(P(i) + 1);
+        // capture the sequential's final hidden (the depth-mixed, output-norm'd row pre-lmhead)
+        let fout = unsafe { std::slice::from_raw_parts(ea.arena_ptr().add(ea.ar.fout as usize), 2304) };
+        seq_hidden.push(fout.to_vec());
+        // top-3 logits at the position the step just predicted (ar.logits), RAW
+        let lg = unsafe { std::slice::from_raw_parts(ea.arena_ptr().add(ea.ar.logits as usize), VPAD) };
+        let mut top: Vec<(f32, usize)> = lg.iter().take(VPAD).enumerate().map(|(j, &x)| (x, j)).collect();
+        top.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        seq_logits.push((top[0].0, top[1].0, top[0].0 - top[1].0));
     }
     // batched verify on a same-state engine: batch [last, g0..g7] at positions len-1..len+7
     let (eb, _tkb, _) = mk("b");
     *eb.vlog.borrow_mut() = Some(eb.gpu.buffer((8 * VPAD + 8 * DE) * 4));
-    let mut batch = vec![toks[len - 1]];
-    batch.extend_from_slice(&g[..7]);
-    eb.set_tokens(len - 1, &batch);
-    eb.reserve(len + 12, true);
+    let mut batch = vec![if z0 { toks_ref[0] } else { toks[len - 1] }];
+    let bpos = P(0);
+    if std::env::var("INK_LEAKTEST").is_ok() {
+        // rows 0-3 inputs = true continuation; rows 4-7 = garbage. If rows 0-3 predictions change
+        // vs the true-run, future rows leak backward into earlier rows (anti-causal state chain).
+        batch.extend_from_slice(&[g[0], g[1], g[2], 777, 888, 999, 1111]);
+    } else {
+        batch.extend_from_slice(&g[..7]);
+    }
+    eb.set_tokens(bpos, &batch);
+    eb.reserve((bpos + 12).max(64), true);
+    eb.ensure_batch(8);
     let cb = eb.gpu.cmd();
-    eb.encode_prefill_verify(&cb, len - 1, 8);
+    eb.encode_prefill_verify(&cb, bpos, 8);
     cb.commit(); cb.waitUntilCompleted();
+    // single-row verify comparison: 8 separate t=1 verify calls (each row is the LAST -> exact path)
+    let (ec, _tkc, _) = mk("c");
+    *ec.vlog.borrow_mut() = Some(ec.gpu.buffer((8 * VPAD + 8 * DE) * 4));
+    let mut one = vec![0u32; 8];
+    for i in 0..8 {
+        let pp = P(i);
+        ec.set_tokens(pp, &[batch[i]]);
+        ec.gen_reserve(pp);
+        ec.ensure_batch(4);
+        let cb = ec.gpu.cmd();
+        ec.encode_prefill_verify(&cb, pp, 1);
+        cb.commit(); cb.waitUntilCompleted();
+        one[i] = ec.token_at(pp + 1);
+    }
     let seq = format!("seq : {}", g.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "));
     let ver = format!("vrfy: {}", (0..8).map(|i| eb.token_at(len + i).to_string()).collect::<Vec<_>>().join(", "));
+    let one_s = format!("one : {}", one.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "));
     println!("{seq}");
     println!("{ver}");
+    println!("{one_s}");
+    for i in 0..8 { if one[i] != g[i] { println!("  SINGLE-ROW {i}: seq {} vs one {}", g[i], one[i]); } }
     for i in 0..8 {
         let m = if eb.token_at(len + i) == g[i] { "  ok" } else { "DIFF" };
         if m == "DIFF" { println!("  row {i} (pos {}) seq {} vs verify {}", len + i, g[i], eb.token_at(len + i)); }
@@ -560,6 +602,27 @@ fn vdiag(o: &Opts) {
         println!("hidden row1 [0..8]      : {}", fmt(v(8 * vp + e, 8)));
         println!("hidden row1 sum[..64]   : {:.1}", v(8 * vp + e, 64).iter().sum::<f32>());
         println!("hidden row0 sum[..64]   : {:.1}", v(8 * vp, 64).iter().sum::<f32>());
+        // per-row logits: top-2 + span, vs the sequential decode's at the SAME position
+        for i in 0..8 {
+            let lrow = unsafe { std::slice::from_raw_parts(c.add(i * vp), vp) };
+            let mut top: Vec<(f32, usize)> = lrow.iter().enumerate().map(|(j, &x)| (x, j)).collect();
+            top.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            let (t1, t2) = (top[0].0, top[1].0);
+            if i < seq_logits.len() {
+                let (s1, s2, span) = seq_logits[i];
+                println!("row {i}: verify top {:.3}/{:.3} (span {:.3})  | seq top {:.3}/{:.3} (span {:.3})  diff-span {:.3}",
+                         t1, t2, t1 - t2, s1, s2, span, (t1 - t2) - span);
+            }
+        }
+        // per-row hidden diff vs the sequential's per-position hidden
+        for i in 0..8 {
+            let vh: Vec<f32> = unsafe { std::slice::from_raw_parts(c.add(8 * vp + i * e), e) }.to_vec();
+            if i < seq_hidden.len() {
+                let d: f32 = vh.iter().zip(&seq_hidden[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let dd = || { let s: f32 = vh.iter().zip(&seq_hidden[i]).map(|(a, b)| (a - b) * (a - b)).sum(); (s / e as f32).sqrt() };
+                println!("row {i}: hidden maxdiff {d:.4} rmse {:.4} (pred {})", dd(), eb.token_at(len + i));
+            }
+        }
     }
 }
 
