@@ -554,6 +554,15 @@ fn vdiag(o: &Opts) {
             cb.commit(); cb.waitUntilCompleted();
             let lo2 = ebs.last_out.get();
             eprintln!("[bisect-dbg] k={k} batch last_out={} last_mid={}", lo2, ebs.last_mid.get());
+            if k == 1 {
+                // scratch history check: read fp16 halves at the kcopy history region
+                let vs = ebs.kv_swa_ptr();
+                let h16 = |idx: usize| unsafe { std::slice::from_raw_parts((vs as *const u16).add((ebs.batch_sk() as usize + idx * 128) as usize) as *const u16, 8) };
+                let hidx = |pos: usize| pos + 1024 + 64 - (lenb - 1);  // idx = pos - kpos0 (g=0)
+                eprintln!("[scratch] hist pos={} idx={}: {:?}", lenb - 2, hidx(lenb - 2), h16(hidx(lenb - 2)));
+                eprintln!("[scratch] hist pos={} idx={}: {:?}", lenb - 3, hidx(lenb - 3), h16(hidx(lenb - 3)));
+                eprintln!("[scratch] batch row0 idx={}:  {:?}", hidx(lenb - 1), h16(hidx(lenb - 1)));
+            }
             let boff = ebs.batch_vec0() as usize + lo2 * ebs.batch_cap() * 2304usize;
             let w = unsafe { std::slice::from_raw_parts(ebs.arena_ptr().add(boff), 2304) };
             let rmse: f32 = (v.iter().zip(w).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / 2304.0f32).sqrt();

@@ -1376,6 +1376,11 @@ impl Engine {
     pub fn batch_cap(&self) -> usize { self.ba.get().cap }
     /// dev only (vdiag): clear the layer-call counter (encode_prefill doesn't reset it)
     pub fn reset_done(&self) { self.done.set(0); }
+    /// dev only (vdiag): the batch scratch (swa history + batch keys) offsets
+    pub fn batch_sk(&self) -> u32 { self.ba.get().sk }
+    /// dev only (vdiag): read pointer into the swa KV scratch (buffer 3)
+    pub fn kv_swa_ptr(&self) -> *const u8 { self.kv_swa.borrow().contents().as_ptr() as *const u8 }
+    pub fn batch_scap(&self) -> usize { EXT + self.ba.get().cap + 2 * KGUARD }
     pub fn token_at_lane(&self, l: usize, i: usize) -> u32 {
         unsafe { *((self.toks.contents().as_ptr() as *const u8).add(l * self.toks_lane()) as *const i32).add(i) as u32 }
     }
