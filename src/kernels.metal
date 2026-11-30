@@ -1567,6 +1567,11 @@ kernel void k_moe_gu4(device const uchar * W [[buffer(0)]], device const uchar *
     }
 }
 
+template <int NR> inline void down_rows2_q2(device const uchar * eb, uint row0, uint row_bytes, int b,
+    thread const float4 * x0, thread const float4 * x1, float w0, float w1, thread float * a0, thread float * a1);
+template <int NR> inline void down_rows1_q2(device const uchar * eb, uint row0, uint row_bytes, int b,
+    thread const float4 * x0, float w0, thread float * a0);
+
 kernel void k_moe_down4_q2(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                            device float * CS [[buffer(4)]], constant Moe4Args & a [[buffer(5)]], uint tg [[threadgroup_position_in_grid]],
                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
