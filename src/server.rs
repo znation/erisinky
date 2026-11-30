@@ -267,6 +267,8 @@ struct Lane {
     pos: usize,
     act: Option<Active>,
     used: u64,
+    /// K/V before `cache_len` and the GPU conv-state snapshot are valid
+    cache_len: usize,
 }
 
 struct Active {
@@ -307,13 +309,13 @@ fn lane_done(l: &Lane, ctx: usize) -> bool {
 }
 
 /// Feed a prompt into a lane. `base` tokens are already in its K/V cache.
-fn prefill(eng: &Engine, lane: &mut Lane, li: usize, toks: &[u32]) -> Result<u32, String> {
+fn prefill(eng: &Engine, lane: &mut Lane, li: usize, toks: &[u32], base: usize) -> Result<u32, String> {
     eng.ensure_batch(PF_CHUNK.min(eng.chunk));
-    eng.reset_seq(li);
+    if base > 0 { eng.restore_cs_seq(li); } else { eng.reset_seq(li); }
     lane.tokens = toks.to_vec();
-    lane.pos = 0;
+    lane.pos = base;
     eng.set_tokens_seq(li, 0, toks);
-    let mut p = 0;
+    let mut p = base;
     while p < toks.len() {
         let t = (toks.len() - p).min(PF_CHUNK).min(eng.chunk);
         let last = p + t == toks.len();
@@ -347,7 +349,7 @@ fn finish(lane: &mut Lane, li: usize, ctx: usize) {
               a.prompt_tokens, a.base, a.prefill_s * 1e3, a.gen.len(),
               a.gen.len() as f64 / dec_s.max(1e-9), a.batch_sum as f64 / a.steps.max(1) as f64,
               finish, a.t0.elapsed().as_secs_f64());
-    if lane.pos >= ctx.saturating_sub(2) { lane.tokens = vec![]; lane.pos = 0; }
+    if lane.pos >= ctx.saturating_sub(2) { lane.tokens = vec![]; lane.pos = 0; lane.cache_len = 0; }
 }
 
 fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize, String>>) {
@@ -359,7 +361,7 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
     eng.ensure_batch(PF_CHUNK.min(eng.chunk));
     let mut lanes: Vec<Lane> = (0..4).map(|i| {
         eng.set_tokens_seq(i, 0, &[dummy]);
-        Lane { tokens: vec![dummy], pos: 0, act: None, used: 0 }
+        Lane { tokens: vec![dummy], pos: 0, act: None, used: 0, cache_len: 0 }
     }).collect();
     let _ = ready.send(Ok(eng.max_ctx));
     let mut queue: VecDeque<Job> = Default::default();
@@ -384,14 +386,35 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
                 let _ = job.ev.send(Event::Error(format!("the prompt is {n} tokens; this server's context is {} tokens", o.ctx)));
                 continue;
             }
-            let li = (0..4).filter(|&i| lanes[i].act.is_none()).min_by_key(|&i| lanes[i].used).unwrap();
+            // lane affinity: the free lane whose cached prompt is a prefix of this prompt.
+            let mut best: Option<(usize, usize)> = None;
+            if job.use_cache {
+                for (i, l) in lanes.iter().enumerate() {
+                    if l.act.is_some() || l.cache_len == 0 || n <= l.cache_len || l.tokens.len() < l.cache_len { continue; }
+                    if common_prefix(&l.tokens[..l.cache_len], &toks) == l.cache_len
+                        && best.map_or(true, |(bl, _)| l.cache_len > bl) {
+                        best = Some((l.cache_len, i));
+                    }
+                }
+            }
+            let li = best.map(|(_, i)| i)
+                .unwrap_or_else(|| (0..4).filter(|&i| lanes[i].act.is_none()).min_by_key(|&i| lanes[i].used).unwrap());
+            let base = best.map(|(n, _)| n).unwrap_or(0);
+            if base == 0 && lanes.iter().all(|l| l.act.is_none()) {
+                // A cache miss after a decode step needs the K/V and conv state cleared;
+                // otherwise the full prefill runs against stale batched-decode state.
+                eng.reset();
+                for l in lanes.iter_mut() { l.cache_len = 0; }
+            }
+            eprintln!("[serve] admit n={n} base={base} lane={li} caches={:?}", lanes.iter().map(|l| l.cache_len).collect::<Vec<_>>());
             let lane = &mut lanes[li];
             lane.used = tick;
+            if base == 0 { lane.cache_len = 0; }
             let tp = Instant::now();
-            let first = match prefill(&eng, lane, li, &toks) {
+            let first = match prefill(&eng, lane, li, &toks, base) {
                 Ok(t) => t,
                 Err(e) => {
-                    lane.tokens = vec![dummy]; lane.pos = 0;
+                    lane.tokens = vec![dummy]; lane.pos = 0; lane.cache_len = 0;
                     let _ = job.ev.send(Event::Error(e));
                     continue;
                 }
@@ -402,7 +425,9 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
             eng.set_tokens_seq(li, n, &[tok]);
             lane.tokens.push(tok);
             lane.pos = n;
-            let mut a = Active { job, sampler, parser: Parser::new(), gen: Vec::new(), max, prompt_tokens: n, base: 0,
+            eng.snapshot_cs_seq(li);
+            lane.cache_len = n;
+            let mut a = Active { job, sampler, parser: Parser::new(), gen: Vec::new(), max, prompt_tokens: n, base,
                                  ended: false, gone: false, t0, t_dec: Some(Instant::now()), prefill_s: tp.elapsed().as_secs_f64(),
                                  batch_sum: 0, steps: 0 };
             emit(&tk, &mut a, tok);
@@ -432,19 +457,10 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
             if active > 0 {
                 // One active lane uses the single-query prefill path (it is much faster than a four-row
                 // step whose other three rows are parked). Two or more use the batched step.
-                let (li1, p1) = lanes.iter().enumerate().find(|(_, l)| l.act.as_ref().is_some_and(|a| !a.ended && !a.gone && a.gen.len() < a.max && l.pos + 1 < o.ctx))
-                    .map(|(i, l)| (i, l.pos)).unwrap_or((0, 0));
                 let cb = eng.gpu.cmd();
-                if active == 1 {
-                    eng.ensure_batch(PF_CHUNK.min(eng.chunk));
-                    eng.encode_prefill_seq(&cb, li1, p1, 1, true, true);
-                } else {
-                    // The four-row step needs the decode arena only. Releasing the prefill arena
-                    // before it matches the quad CLI and keeps the Metal working set down.
-                    eng.release_batch();
-                    eng.gen_reserve(maxpos + 1);
-                    eng.encode_step4(&cb, pos, true, true);
-                }
+                eng.release_batch();
+                eng.gen_reserve(maxpos + 1);
+                eng.encode_step4(&cb, pos, true, true);
                 cb.commit();
                 cb.waitUntilCompleted();
                 if !matches!(cb.status(), objc2_metal::MTLCommandBufferStatus::Completed) {

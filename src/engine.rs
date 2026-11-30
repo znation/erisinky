@@ -434,7 +434,7 @@ impl VecAlloc {
 pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
-    w: Buf, w2: Buf, wsplit: usize, w2_map: *mut u8, pub pb: Buf, cs: Buf, pub toks: Buf, ctr: Buf,
+    w: Buf, w2: Buf, wsplit: usize, w2_map: *mut u8, pub pb: Buf, cs: Buf, cs_cache: Vec<Buf>, pub toks: Buf, ctr: Buf,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -658,6 +658,7 @@ impl Engine {
         let kv_swa = gpu.buffer(nseq * n_swa * 2 * NKV * cap0 * HD * kvb);
         let kv_full = gpu.buffer(nseq * n_full * 2 * NKV * cap0 * HD * kvb);
         let cs = gpu.buffer(nseq * N_SLOT * NCH * 3 * 4);
+        let cs_cache: Vec<Buf> = (0..nseq).map(|_| gpu.buffer(N_SLOT * NCH * 3 * 4)).collect();
         let cs_hist = gpu.buffer(nseq * N_SLOT * (MAX_SPEC + 1) * NCH * 3 * 4);
         let toks = gpu.buffer(nseq * (max_ctx + 8) * 4);
         let ctr = gpu.buffer(4096 * 4);
@@ -685,7 +686,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, w2, wsplit, w2_map, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), cs, cs_hist, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), cs, cs_cache, cs_hist, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(), nseq, n_swa, n_full,
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
@@ -1351,6 +1352,16 @@ impl Engine {
     }
 
 
+    /// Snapshot one sequence's conv state on the GPU (prompt cache; the K/V prefix stays in place).
+    pub fn snapshot_cs_seq(&self, seq: usize) {
+        let per = self.cs.length() / self.nseq;
+        self.gpu.blit_copy(&self.cs, seq * per, &self.cs_cache[seq], 0, per);
+    }
+    /// Restore a `snapshot_cs_seq` copy. The GPU must be idle.
+    pub fn restore_cs_seq(&self, seq: usize) {
+        let per = self.cs.length() / self.nseq;
+        self.gpu.blit_copy(&self.cs_cache[seq], 0, &self.cs, seq * per, per);
+    }
     /// Clear one sequence's conv state. K/V is overwritten by the next prefill; zeroing the
     /// whole K/V cache here costs a multi-second Metal page stall on a 16 GB M1.
     pub fn reset_seq(&self, seq: usize) {
