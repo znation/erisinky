@@ -557,7 +557,7 @@ fn vdiag(o: &Opts) {
             if k == 1 {
                 // scratch history check: read fp16 halves at the kcopy history region
                 let vs = ebs.kv_swa_ptr();
-                let h16 = |idx: usize| unsafe { std::slice::from_raw_parts((vs as *const u16).add((ebs.batch_sk() as usize + idx * 128) as usize) as *const u16, 8) };
+                let h16 = |idx: usize| unsafe { std::slice::from_raw_parts((vs as *const u16).add(ebs.batch_sk() as usize * 2 + idx * 128) as *const u16, 8) };
                 let hidx = |pos: usize| pos + 1024 + 64 - (lenb - 1);  // idx = pos - kpos0 (g=0)
                 eprintln!("[scratch] hist pos={} idx={}: {:?}", lenb - 2, hidx(lenb - 2), h16(hidx(lenb - 2)));
                 eprintln!("[scratch] hist pos={} idx={}: {:?}", lenb - 3, hidx(lenb - 3), h16(hidx(lenb - 3)));
