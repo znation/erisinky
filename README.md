@@ -194,8 +194,12 @@ floor at the measured ~290 GB/s is ~11 ms/token. The engine runs at ~15.9 ms; ll
   (`INK_KVQ=kbits,vbits inkling check`, which rounds the fp16 cache in place) even 12 bits per value flip two of 61.
 - Two sequences can be decoded together (`inkling duo`): one model, one weight read per dense projection, two-row
   decode attention (`k_attn_q1_2`), and per-sequence K/V, conv state and routing. Default MoE stays per row; the optional
-  union-expert path (`INK_DUO_UNION=1`) is exact but slower on this M1 (21.8 vs 27.0 t/s at 1k, 23.6 vs 28.8 at 32k),
-  so it is not the default. `INK_DUO_ATTN1=1` selects the old per-row attention; two-row attention is exact and neutral
+  union-expert path (`INK_DUO_UNION=1`) is exact and now faster when the two rows share routed experts: the union list is
+  built once per layer and its dual-row gate/up kernel reads each shared expert's weights once for both rows (float4
+  activation loads, same f32 summation order). Measured in one session: 28.4 vs 26.1 t/s at 1k and 27.1 vs 24.9 at 2x32k
+  (both sequences on the same prompt), byte-identical streams. The duo benchmark uses the same prompt twice, so its two
+  rows share all 8 experts; with unrelated prompts the shared count is ~1, so the gain there is much smaller. It stays opt-in.
+  `INK_DUO_ATTN1=1` selects the old per-row attention; two-row attention is exact and neutral
   at 1k/32k. Measured: 5.6k 25.2 t/s aggregate, 2 x 32k 28.3 t/s, byte-identical streams. The exact fp16 cache caps it
   at 2 x 32k on 16 GB: 2 x 64k/48k needs more cache than fits and the GPU fails the command buffer with
   `Insufficient Memory`.
