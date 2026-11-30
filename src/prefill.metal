@@ -702,6 +702,58 @@ kernel void k_gemm_t(device const uchar * W [[buffer(0)]], device const uchar * 
     }
 }
 
+// Dedicated four-token dense GEMM: the ordinary tensor GEMM computes 32 token rows even
+// when only T=4 are live. This variant uses an 8-token tensor tile (4 live rows) and the same
+// 64-row weight tile.
+#define VBN 8
+typedef mpp::tensor_ops::matmul2d<
+    mpp::tensor_ops::matmul2d_descriptor(VBN, GM_BM, GM_BK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+    execution_simdgroups<4>> GemmOp4;
+kernel void k_gemm_t4(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                      constant GemmArgs & args [[buffer(5)]],
+                      uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[GM_BM * GM_BK];
+    threadgroup half sb[VBN * GM_BK];
+    threadgroup float sc[VBN * GM_BM];
+    uint si = 0;
+    while (si + 1 < args.nseg && tgp.x >= args.seg[si + 1].tile_start) si++;
+    constant GSeg & S = args.seg[si];
+    const uint r0 = (tgp.x - S.tile_start) * GM_BM, t0 = tgp.y * VBN;
+    const uint T = args.T, K = S.K;
+    const ulong wo = ulong(S.w_hi) << 32 | S.w_lo; device const uchar * wb = S.wsrc ? PB + wo : wptr(W, W2, wo);
+    const uint wr = tid / 2, wh = tid % 2;
+    const uint xt = tid / 4, xk = (tid % 4) * 8;
+    const bool wvalid = r0 + wr < S.nrows, xvalid = t0 + xt < T;
+    device const uchar * wrow = wb + (ulong) min(r0 + wr, S.nrows - 1) * S.row_bytes;
+    const uint xr = min(t0 + xt, T - 1);
+    const uint KX = S.in2 ? K / 2 : K;
+    device const float * xrow = A + S.in_off + (ulong) xr * KX;
+    device const float * xrow2 = A + S.in2 + (ulong) xr * KX - KX;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(GM_BK, GM_BM));
+    auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sb, dextents<int32_t, 2>(GM_BK, VBN));
+    GemmOp4 mm;
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+    for (uint k0 = 0; k0 < K; k0 += GM_BK) {
+        half wv[16];
+        deq16(wrow, S.wtype, k0 + 16 * wh, wv);
+        device const float * xs = (S.in2 && k0 >= KX) ? xrow2 : xrow;
+        const float4 x0 = *(device const float4 *) (xs + k0 + xk), x1 = *(device const float4 *) (xs + k0 + xk + 4);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = 0; i < 16; i++) sa[wr * GM_BK + 16 * wh + i] = wvalid ? wv[i] : half(0);
+        if (xt < VBN) for (int i = 0; i < 4; i++) { sb[xt * GM_BK + xk + i] = xvalid ? half(x0[i]) : half(0); sb[xt * GM_BK + xk + 4 + i] = xvalid ? half(x1[i]) : half(0); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mm.run(tB, tA, cT);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc, dextents<int32_t, 2>(GM_BM, VBN));
+    cT.store(tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < VBN * GM_BM; i += 128) {
+        const uint t = i / GM_BM, r = i % GM_BM;
+        if (t0 + t < T && r0 + r < S.nrows) A[S.out_off + (t0 + t) * S.ldo + r0 + r] = sc[i];
+    }
+}
+
 kernel void k_moe_gemm_t(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device float * A [[buffer(2)]], constant MoeGemmArgs & a [[buffer(5)]],
                          uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup half sa[GM_BM * GM_BK];
