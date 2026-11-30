@@ -555,9 +555,25 @@ fn vdiag(o: &Opts) {
             let lo2 = ebs.last_out.get();
             eprintln!("[bisect-dbg] k={k} batch last_out={} last_mid={}", lo2, ebs.last_mid.get());
             if k == 1 {
+                // full scratch scan: find the first 16-run of nonzero halves
+                {
+                    let vs = ebs.arena_ptr() as *const u16;
+                    let base = ebs.batch_sk() as usize * 2;
+                    let mut found = 0usize;
+                    for i in (0..200000usize).step_by(16) {
+                        let r = unsafe { std::slice::from_raw_parts(vs.add(base + i), 16) };
+                        if r.iter().any(|&x| x != 0) { found = i; break; }
+                    }
+                    if found > 0 {
+                        let r = unsafe { std::slice::from_raw_parts(vs.add(base + found), 16) };
+                        eprintln!("[scratch-first] idx={found}: {r:?}");
+                    } else {
+                        eprintln!("[scratch-first] NO nonzero halves in 200k");
+                    }
+                }
                 // scratch history check: read fp16 halves at the kcopy history region
-                let vs = ebs.kv_swa_ptr();
-                let h16 = |idx: usize| unsafe { std::slice::from_raw_parts((vs as *const u16).add(ebs.batch_sk() as usize * 2 + idx * 128) as *const u16, 8) };
+                let vs = ebs.arena_ptr() as *const u16;
+                let h16 = |idx: usize| unsafe { std::slice::from_raw_parts(vs.add(ebs.batch_sk() as usize * 2 + idx * 128), 8) };
                 let hidx = |pos: usize| pos + 1024 + 64 - (lenb - 1);  // idx = pos - kpos0 (g=0)
                 eprintln!("[scratch] hist pos={} idx={}: {:?}", lenb - 2, hidx(lenb - 2), h16(hidx(lenb - 2)));
                 eprintln!("[scratch] hist pos={} idx={}: {:?}", lenb - 3, hidx(lenb - 3), h16(hidx(lenb - 3)));
