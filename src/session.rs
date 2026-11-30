@@ -394,7 +394,7 @@ fn ngram(h: &[u32]) -> Option<u32> {
     ngram_draft(h, 1).first().copied()
 }
 
-fn ngram_draft(h: &[u32], max: usize) -> Vec<u32> {
+pub(crate) fn ngram_draft(h: &[u32], max: usize) -> Vec<u32> {
     if max == 0 { return Vec::new(); }
     for l in (2..=16).rev() {
         if h.len() <= l { continue; }

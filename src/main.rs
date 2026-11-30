@@ -713,6 +713,66 @@ fn routes(o: &Opts) {
     std::fs::write(&o.reference, out).unwrap();
 }
 
+/// dev: n-gram acceptance over the recorded tumwater fixture
+fn draftcheck(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    let tk = Tokenizer::load(&eng.g);
+    let fx: serde_json::Value = serde_json::from_slice(&std::fs::read(&o.reference).expect("read fixture")).expect("fixture JSON");
+    let max = std::env::var("INK_SPEC_D").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
+    let mut checks = 0usize; let mut accepted = 0usize; let mut out_tokens = 0usize; let mut fallback = 0usize;
+    let mut by_q = [0usize; 8]; let mut turns = 0usize; let mut bytes = 0usize;
+    let mut turn_ratios: Vec<f64> = Vec::new();
+    let sessions = fx.get("sessions").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    for sess in &sessions {
+        let reqs = sess.get("requests").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+        for k in 0..reqs.len().saturating_sub(1) {
+            let prev = reqs[k].get("messages").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+            let next = reqs[k + 1].get("messages").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+            if next.len() <= prev.len() { continue; }
+            let Some(asst) = next[prev.len()..].iter().find(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant")).cloned() else { continue };
+            let mut with = prev.clone(); with.push(asst);
+            let ptext = match server::render(&serde_json::json!({"messages": prev.clone()}), None) { Ok(s) => s, Err(_) => continue };
+            let ftext = match server::render(&serde_json::json!({"messages": with}), None) { Ok(s) => s, Err(_) => continue };
+            let pt = tk.encode(&ptext, true);
+            let ft = tk.encode(&ftext, true);
+            let common = pt.iter().zip(&ft).take_while(|(a, b)| a == b).count();
+            if common + 1 >= ft.len() { continue; }
+            let out = &ft[common..];
+            bytes += out.len() * 4;
+            out_tokens += out.len();
+            turns += 1;
+            let (mut tchecks, mut tacc) = (0usize, 0usize);
+            let mut cur = common;
+            while cur < ft.len() {
+                let draft = session::ngram_draft(&ft[..cur], max);
+                if draft.is_empty() {
+                    fallback += 1;
+                    cur += 1;
+                    continue;
+                }
+                checks += 1; tchecks += 1;
+                let mut q = 0usize;
+                while q < draft.len() && cur + q < ft.len() && ft[cur + q] == draft[q] { q += 1; }
+                by_q[q.min(by_q.len() - 1)] += 1;
+                accepted += q; tacc += q;
+                if cur + q >= ft.len() { break; }
+                cur += q + 1;
+            }
+            if tchecks > 0 { turn_ratios.push((tacc + tchecks) as f64 / tchecks as f64); }
+        }
+    }
+    turn_ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let pct = |q: f64| if turn_ratios.is_empty() { 0.0 } else { turn_ratios[((turn_ratios.len() - 1) as f64 * q).round() as usize] };
+    println!("turns={turns} out_tokens={out_tokens} bytes={bytes} D={max}");
+    println!("checks={checks} fallback={fallback} accepted_draft={accepted} accepted_total={}", accepted + checks);
+    if checks > 0 {
+        println!("accepted_draft/check={:.3} accepted_total/check={:.3}", accepted as f64 / checks as f64,
+                 (accepted + checks) as f64 / checks as f64);
+    }
+    println!("turn accepted_total/check p10={:.2} p50={:.2} p90={:.2}", pct(0.1), pct(0.5), pct(0.9));
+    println!("q histogram: {:?}", &by_q[..=max.min(by_q.len() - 1)]);
+}
+
 /// dev: cost of a batched pass of T tokens vs one decode step
 fn vcost(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
@@ -756,6 +816,7 @@ fn main() {
         "prof" => prof(&o),
         "routes" => routes(&o),
         "vcost" => vcost(&o),
+        "draftcheck" => draftcheck(&o),
         "prof_pf" => prof_pf(&o),
         "kmoe" => {
             let eng = Engine::load(&o.model, 4096);
