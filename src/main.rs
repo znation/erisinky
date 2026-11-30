@@ -516,6 +516,53 @@ fn vdiag(o: &Opts) {
         eng.set_tokens(0, &toks);
         (eng, tk, toks)
     };
+    if std::env::var("INK_BISECT").is_ok() {
+        // per-visit residual bisection: run with stop=k (k=1..48), read last_out (real, post-wait).
+        // Compares the DECODE step at len-1 against the BATCH verify row 0 (same position).
+        let (ed, _td0, toks_ref) = mk("a");
+        let lenb = toks_ref.len();
+        let (ebs, _tb0, _) = mk("a");
+        *ebs.vlog.borrow_mut() = Some(ebs.gpu.buffer((8 * VPAD + 8 * DE) * 4));
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::io::stderr());
+        for k in 1..=48usize {
+            // decode side (full prefill, stopped step)
+            ed.stop.set(usize::MAX);
+            let cb = ed.gpu.cmd();
+            ed.encode_prefill(&cb, 0, lenb, false, false);
+            cb.commit(); cb.waitUntilCompleted();
+            ed.stop.set(k);
+            ed.gen_reserve(lenb - 1);
+            ed.step(lenb - 1, true, true).waitUntilCompleted();
+            let lo = ed.last_out.get();
+            let doff = lo * 2304usize;
+            let v = unsafe { std::slice::from_raw_parts(ed.arena_ptr().add(doff), 2304) };
+            // batch side (full prefill, stopped verify)
+            ebs.stop.set(usize::MAX);
+            let cb = ebs.gpu.cmd();
+            ebs.encode_prefill(&cb, 0, lenb, false, false);
+            cb.commit(); cb.waitUntilCompleted();
+            let mut b2 = vec![toks_ref[lenb - 1]];
+            b2.extend_from_slice(&[777u32; 7]);
+            ebs.set_tokens(lenb - 1, &b2);
+            ebs.reserve(lenb + 12, true);
+            ebs.ensure_batch(8);
+            ebs.stop.set(k);
+            ebs.reset_done();
+            let cb = ebs.gpu.cmd();
+            ebs.encode_prefill_verify(&cb, lenb - 1, 8);
+            cb.commit(); cb.waitUntilCompleted();
+            let lo2 = ebs.last_out.get();
+            eprintln!("[bisect-dbg] k={k} batch last_out={} last_mid={}", lo2, ebs.last_mid.get());
+            let boff = ebs.batch_vec0() as usize + lo2 * ebs.batch_cap() * 2304usize;
+            let w = unsafe { std::slice::from_raw_parts(ebs.arena_ptr().add(boff), 2304) };
+            let rmse: f32 = (v.iter().zip(w).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / 2304.0f32).sqrt();
+            let dmax: f32 = v.iter().zip(w).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let _ = writeln!(out, "[bisect] k={k:2} rmse={rmse:.5} max={dmax:.5} dlo={lo} d_off={doff} blo={lo2} boff={boff} d=[{:.3} {:.3} {:.3} {:.3}] b=[{:.3} {:.3} {:.3} {:.3}]", v[0],v[1],v[2],v[3],w[0],w[1],w[2],w[3]);
+            let _ = out.flush();
+        }
+        std::process::exit(0);
+    }
     let (ea, _tka, toks_ref) = mk("a");
     let len = toks_ref.len();
     let z0 = std::env::var("INK_P0ZERO").is_ok();

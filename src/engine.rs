@@ -1371,6 +1371,11 @@ impl Engine {
     pub fn arena_ptr(&self) -> *const f32 {
         unsafe { self.act.borrow().contents().as_ptr() as *const f32 }
     }
+    /// dev only (vdiag): batch arena vec base + cap (for reading per-row residuals)
+    pub fn batch_vec0(&self) -> u32 { self.ba.get().vec0 }
+    pub fn batch_cap(&self) -> usize { self.ba.get().cap }
+    /// dev only (vdiag): clear the layer-call counter (encode_prefill doesn't reset it)
+    pub fn reset_done(&self) { self.done.set(0); }
     pub fn token_at_lane(&self, l: usize, i: usize) -> u32 {
         unsafe { *((self.toks.contents().as_ptr() as *const u8).add(l * self.toks_lane()) as *const i32).add(i) as u32 }
     }
@@ -2284,6 +2289,9 @@ impl Engine {
             self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
         }
         self.last_out.set(out); self.last_mid.set(mid);
+        if std::env::var("INK_DUMPHID").is_ok() {
+            eprintln!("[dhid] b_out id={out} ip={ip}");
+        }
         out
     }
 
@@ -2777,6 +2785,7 @@ impl Engine {
         self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
         let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
+        self.last_out.set(out); self.last_mid.set(mid);
         out
     }
 }
