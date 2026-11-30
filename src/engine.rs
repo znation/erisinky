@@ -110,7 +110,10 @@ struct MvArgs { nseg: u32, eps: f32, post: u32, ctr: u32, bias_off: u32, sel_off
 /// one GEMV segment for two independent rows: the weights are read once, each row has its own input / output / state
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct Seg2 { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, tg_start: u32, pad0: u32,
-              in0: u32, in1: u32, out0: u32, out1: u32, epi: u32, convw_off: u32, cs0: u32, cs1: u32, res0: i32, res1: i32 }
+              in0: u32, in1: u32, out0: u32, out1: u32, epi: u32, convw_off: u32, cs0: u32, cs1: u32, res0: i32, res1: i32,
+              /// INK_SPEC2 verification: when hist_stride != 0 the epilogue records each row's post-conv state in `cs_hist`
+              /// (row 0 at hist_off, row 1 one stride later), so a rejected draft can restore the state after row 0
+              hist_off: u32, hist_stride: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct Mv2Args { nseg: u32, eps: f32, pad0: u32, pad1: u32, seg: [Seg2; 12] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -193,6 +196,8 @@ struct Moe2Args {
     gu_lo: u32, gu_hi: u32, gu_expert_bytes: u32, gu_row_bytes: u32, gu_type: u32,
     dn_lo: u32, dn_hi: u32, dn_expert_bytes: u32, dn_row_bytes: u32, dn_type: u32,
     out0: u32, out1: u32, res0: i32, res1: i32, cs0: u32, cs1: u32, convw_off: u32,
+    /// INK_SPEC2 verification: per-row post-conv state recording (see Seg2)
+    hist_off: u32, hist_stride: u32,
     beta: f32, lbeta: f32, pad: [u32; 2],
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -441,8 +446,6 @@ pub struct Engine {
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
     /// layers every key. Both buffers are sized to the context and grow with it.
     kv_swa: std::cell::RefCell<Buf>, kv_full: std::cell::RefCell<Buf>, cs_hist: Buf, swa_cap: std::cell::Cell<usize>, full_cap: std::cell::Cell<usize>,
-    /// INK_SPEC2: GPU copy of one sequence's conv state, taken before a two-token check so a rejected draft rolls back
-    cs_bak: RefCell<Option<Buf>>,
     /// per slot: (is sliding-window, index among the slots of its kind)
     slot_kind: Vec<(bool, usize)>,
     tier: Option<Tier>,
@@ -692,7 +695,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, w2, wsplit, w2_map, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), cs, cs_cache, cs_hist, cs_bak: RefCell::new(None), toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), cs, cs_cache, cs_hist, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(), nseq, n_swa, n_full,
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
@@ -1371,28 +1374,6 @@ impl Engine {
         cb.commit();
         cb.waitUntilCompleted();
     }
-    /// INK_SPEC2: encode a GPU copy of sequence `seq`'s conv state into the rollback buffer. Encoded into `cb` ahead of
-    /// a two-token check, so a rejected draft can put the conv state back without a separate round trip.
-    pub fn encode_cs_backup(&self, cb: &CmdBuf, seq: usize) {
-        let per = self.cs.length() / self.nseq;
-        if self.cs_bak.borrow().is_none() { *self.cs_bak.borrow_mut() = Some(self.gpu.buffer(per)); }
-        let b = self.cs_bak.borrow();
-        let e = Enc::new(cb);
-        e.pso(&self.gpu.pso("k_cs_copy"));
-        e.buf(&self.cs, seq * per, 0);
-        e.buf(b.as_ref().unwrap(), 0, 1);
-        let n = (per / 4) as u32;
-        e.bytes(&n, 2);
-        e.dispatch(((per / 4).div_ceil(1024), 1, 1), 256);
-        e.end();
-    }
-    /// INK_SPEC2: put the conv state copied by `encode_cs_backup` back (used when a draft is rejected).
-    pub fn restore_cs_backup(&self, seq: usize) {
-        let per = self.cs.length() / self.nseq;
-        let b = self.cs_bak.borrow();
-        self.cs_copy(b.as_ref().expect("INK_SPEC2 conv-state backup"), 0, &self.cs, seq * per, per);
-    }
-
     /// Copy one sequence's current conv state out of the GPU buffer. The GPU must be idle.
     pub fn snapshot_cs_seq(&self, seq: usize) -> Vec<u8> {
         assert!(seq < self.nseq);
@@ -2908,6 +2889,10 @@ impl Engine {
         let a = [ar.row(0), ar.row(1)];
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
         let cs = |r: usize| ((seqs[r] * N_SLOT + slot) * NCH * 3) as u32;
+        // verify mode records every branch's per-token conv state (as the prefill verifier does), so a rejected draft
+        // can restore the state after row 0 with `restore_cs(0)`; otherwise no history is written
+        let hstride = if vfy { (NCH * 3) as u32 } else { 0 };
+        let hbase = if vfy { cs(0) * (MAX_SPEC + 1) as u32 } else { 0 };
         let sel_at = |r: usize| a[r].sel_log + (((self.done.get() - 1) * 16) as u32);
         // ---- attention inputs: depth mix (+ loop control) -> normalized q/k/v inputs, per row
         let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
@@ -2970,9 +2955,11 @@ impl Engine {
                 log_alpha: self.log_alpha, log_floor: self.log_floor, is_full: (!l.swa) as u32, kpos0,
             };
             self.go(e, C_KVPREP, "k_kvprep_b", &kp, (1, NKV, 1), 128);
-            let su = StateArgs { x_off: a.k, ldx: (NKV * HD) as u32, cs_off: cs(r), nch: (NKV * HD) as u32, t: 1, hist_off: 0, hist_stride: 0, pad: 0 };
+            let su = StateArgs { x_off: a.k, ldx: (NKV * HD) as u32, cs_off: cs(r), nch: (NKV * HD) as u32, t: 1,
+                                 hist_off: hbase + (r as u32) * hstride, hist_stride: hstride, pad: 0 };
             self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
-            let su = StateArgs { x_off: a.v, ldx: (NKV * HD) as u32, cs_off: cs(r) + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: 1, hist_off: 0, hist_stride: 0, pad: 0 };
+            let su = StateArgs { x_off: a.v, ldx: (NKV * HD) as u32, cs_off: cs(r) + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: 1,
+                                 hist_off: hbase + (NKV * HD * 3) as u32 + (r as u32) * hstride, hist_stride: hstride, pad: 0 };
             self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
             let kps = Self::split_kps(nkeys);
             ns[r] = nkeys.div_ceil(kps);
@@ -3015,6 +3002,7 @@ impl Engine {
         so.res1 = if block_start { -1 } else { ar.vecr(cur, 1) as i32 };
         so.cs0 = cs(0) + (2 * NKV * HD * 3) as u32; so.cs1 = cs(1) + (2 * NKV * HD * 3) as u32;
         so.convw_off = l.attn_post_conv;
+        so.hist_off = hbase + (2 * NKV * HD * 3) as u32; so.hist_stride = hstride;
         self.mv2(e, C_WO, &[so]);
         if block_start { blocks.push(cur); }
         // ---- FFN input: depth mix (+ control), per row
@@ -3073,7 +3061,8 @@ impl Engine {
             dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
             dn_type: l.dn.ty, out0: ar.vecr(out, 0), out1: ar.vecr(out, 1), res0: ar.vecr(mid, 0) as i32, res1: ar.vecr(mid, 1) as i32,
             cs0: cs(0) + ((2 * NKV * HD + E) * 3) as u32, cs1: cs(1) + ((2 * NKV * HD + E) * 3) as u32,
-            convw_off: l.ffn_post_conv, beta: self.situ_beta, lbeta: self.situ_lbeta, pad: [0; 2],
+            convw_off: l.ffn_post_conv, hist_off: hbase + ((2 * NKV * HD + E) * 3) as u32, hist_stride: hstride,
+            beta: self.situ_beta, lbeta: self.situ_lbeta, pad: [0; 2],
         };
         let ua = UnionArgs { sel0: sel_at(0), sel1: sel_at(1), u_id: ar.u_id, u_w0: ar.u_w0, u_w1: ar.u_w1, u_cnt: ar.u_cnt, pad: [0; 2] };
         self.go(e, C_GU, "k_moe_union", &ua, (1, 1, 1), 32);
@@ -3317,7 +3306,7 @@ impl Engine {
                 dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
                 dn_type: l.dn.ty, out0: ar.vecr(out, r0), out1: ar.vecr(out, r1), res0: ar.vecr(mid, r0) as i32, res1: ar.vecr(mid, r1) as i32,
                 cs0: cs(r0) + ((2 * NKV * HD + E) * 3) as u32, cs1: cs(r1) + ((2 * NKV * HD + E) * 3) as u32,
-                convw_off: l.ffn_post_conv, beta: self.situ_beta, lbeta: self.situ_lbeta, pad: [0; 2],
+                convw_off: l.ffn_post_conv, hist_off: 0, hist_stride: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad: [0; 2],
             };
             self.go(e, C_GU, "k_moe_gu2", &ma, (FF / 4, 2 * TOPK, 1), 128);
             self.go(e, C_DOWN, if l.dn.ty == 42 { "k_moe_down2_q2" } else { "k_moe_down2" }, &ma, (E / 4, 1, 1), 64);
@@ -3731,7 +3720,7 @@ impl Engine {
                     gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes, gu_type: l.gu.ty,
                     dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes, dn_type: l.dn.ty,
                     out0: b.ffn_y + (r0 * E) as u32, out1: b.ffn_y + (r1 * E) as u32,
-                    res0: 0, res1: 0, cs0: 0, cs1: 0, convw_off: l.ffn_post_conv,
+                    res0: 0, res1: 0, cs0: 0, cs1: 0, convw_off: l.ffn_post_conv, hist_off: 0, hist_stride: 0,
                     beta: self.situ_beta, lbeta: self.situ_lbeta, pad: [1, 0],
                 };
                 self.go(e, C_GU, "k_moe_gu2", &ma, (FF / 4, 2 * TOPK, 1), 128);
