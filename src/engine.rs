@@ -2807,6 +2807,7 @@ impl Engine {
         let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
         self.last_out.set(out); self.last_mid.set(mid);
+        if self.mix_dbg.get() >= 0 { eprintln!("[allocb] ip={ip} ts={ts} cur_in={cur} mid={mid} out={out}"); }
         out
     }
 }
