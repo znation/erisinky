@@ -397,7 +397,7 @@ fn debug(o: &Opts) {
 /// two independent sequences decoded together: one model, one weight read per projection for both rows, per-sequence
 /// K/V, conv state and attention. Reports aggregate and per-stream throughput.
 fn duo(o: &Opts) {
-    let eng = Engine::load_seq(&o.model, o.ctx, false, 2);
+    let eng = Engine::load_seq(&o.model, o.ctx, engine::KV8.load(std::sync::atomic::Ordering::Relaxed), 2);
     if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); }
     let tk = Tokenizer::load(&eng.g);
     let text = [if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) },
@@ -500,7 +500,7 @@ fn duo(o: &Opts) {
 }
 
 fn quad(o: &Opts) {
-    let eng = Engine::load_seq(&o.model, o.ctx, false, 4);
+    let eng = Engine::load_seq(&o.model, o.ctx, engine::KV8.load(std::sync::atomic::Ordering::Relaxed), 4);
     if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); }
     let tk = Tokenizer::load(&eng.g);
     let text = [if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) },
