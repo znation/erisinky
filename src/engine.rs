@@ -861,6 +861,17 @@ impl Engine {
     /// splits (8 for a full window) beat the generic ~32-key splits: fewer threadgroups redo the query/rel-bias prologue
     /// and the split combine reads 4x fewer partials. Measured at 64k: 16.0 -> 17.3 tok/s, identical greedy output.
     fn swa_kps(nk: usize) -> usize { KPS_CHUNK * nk.div_ceil(KPS_CHUNK * 8) }
+    /// INK_ATTN_DEPTH: split sizing that follows the depth of a full-attention layer instead of the blunt INK_SPLITS target.
+    /// Measured on this GPU (M1 Pro, 16 cores): 8 splits at ~4k keys, 16 at ~8k, 32 from ~16k on; a flat 128 (the
+    /// INK_SPLITS default) costs ~25% more attention time at 16k. The 1024-key sliding-window sizing is untouched.
+    fn full_kps(nk: usize) -> usize {
+        let t = nk.div_ceil(512).clamp(8, 32);
+        KPS_CHUNK * nk.div_ceil(KPS_CHUNK * t)
+    }
+    /// keys per split of a full-attention decode split (depth-aware only with INK_ATTN_DEPTH, else the INK_SPLITS target)
+    fn dec_full_kps(nk: usize) -> usize {
+        if std::env::var("INK_ATTN_DEPTH").is_ok() { Self::full_kps(nk) } else { Self::split_kps(nk) }
+    }
     /// file pieces (offset, positions) that hold positions [a, b) of a slot, in position order (a sliding-window slot's
     /// file is a ring of one window)
     fn tier_pieces(&self, kind: usize, i: usize, a: usize, b: usize) -> Vec<(u64, usize)> {
@@ -2102,7 +2113,7 @@ impl Engine {
                     let phys = if slot < N_PHYS { slot } else { LOOP_START + (slot - N_PHYS) % (LOOP_END - LOOP_START) };
                     let l = &self.layers[phys];
                     let (pos, first, nk) = if sk.0 { (65535usize, 64512usize, 1024usize) } else { (nkeys - 1, 0, nkeys) };
-                    let kps = if sk.0 { Self::swa_kps(nk) } else { Self::split_kps(nk) };
+                    let kps = if sk.0 { Self::swa_kps(nk) } else { Self::dec_full_kps(nk) };
                     let nsplit = nk.div_ceil(kps);
                     self.bind_kv(&e, sk.0);
                     let qa = QAttnArgs {
@@ -2665,7 +2676,7 @@ impl Engine {
             self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
             let su = StateArgs { x_off: ar.v, ldx: (NKV * HD) as u32, cs_off: cs_slot + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: 1, hist_off: 0, hist_stride: 0, pad: 0 };
             self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
-            let kps = if l.swa { Self::swa_kps(nkeys) } else { Self::split_kps(nkeys) };
+            let kps = if l.swa { Self::swa_kps(nkeys) } else { Self::dec_full_kps(nkeys) };
             nsplit = nkeys.div_ceil(kps);
             let qa = QAttnArgs {
                 pos: pos as u32, nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32,
@@ -2723,7 +2734,7 @@ impl Engine {
             // ---- attention (split-K) with the split combine + output gate fused into the last split per kv group
             self.bind_kv(e, l.swa);
             let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
-            let kps = Self::split_kps(nkeys);
+            let kps = if l.swa { Self::split_kps(nkeys) } else { Self::dec_full_kps(nkeys) };
             nsplit = nkeys.div_ceil(kps);
             let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit as u32,
                                 pad: self.sep_comb as u32, ..base };
