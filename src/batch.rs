@@ -1319,7 +1319,10 @@ impl<'a> BatchEngine<'a> {
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.packed_layer(&e, t_tot, &pm, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in 0..LOOP_START {
+            if ip == LOOP_START - 1 { self.packed_tap(&e, cur, 0, t_tot); }
+            cur = self.packed_layer(&e, t_tot, &pm, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+        }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
@@ -1328,6 +1331,8 @@ impl<'a> BatchEngine<'a> {
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
+                if pass == 0 && ip == LOOP_END - 1 { self.packed_tap(&e, cur, 1, t_tot); }
+                if pass == 2 && ip == LOOP_START + 5 { self.packed_tap(&e, cur, 2, t_tot); }
                 cur = self.packed_layer(&e, t_tot, &pm, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
@@ -1448,6 +1453,20 @@ impl<'a> BatchEngine<'a> {
         let mut off = 0usize;
         for &(_, _, toks) in items { out.push(per[off..off + toks.len()].to_vec()); off += toks.len(); }
         out
+    }
+
+    /// Copy the current residual `cur` (t packed rows) into the DSpark tap buffer slot, gated on taps being enabled
+    /// (`Engine::taps`). Zero cost on the dense path. The draft's KV mapper consumes these residuals → inject().
+    fn packed_tap(&self, e: &Enc, cur: usize, slot: usize, t: usize) {
+        let Some(taps) = self.eng.taps.borrow().clone() else { return };
+        let tr = self.eng.taps_rows.get();
+        let d = self.da;
+        let c = DsparkCopyArgs { src_off: d.vec(cur), dst_off: (slot * tr * E) as u32, n: E as u32, T: t as u32, sstride: E as u32, dstride: E as u32 };
+        e.buf(&taps, 0, 8);
+        e.pso(&self.eng.gpu.pso("k_dspark_copy"));
+        e.bytes(&c, 5);
+        e.dispatch((t, 1, 1), 128);
+        e.barrier();
     }
 
     #[allow(clippy::too_many_arguments)]
