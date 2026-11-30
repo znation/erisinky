@@ -700,7 +700,7 @@ fn vdiag(o: &Opts) {
             }
             // k==2: LAYER-1 locus. Compare the decode's prepared query (ar.q f32) vs the batch's
             // (b.qp fp16, row 0) for the target position, and the layer-1 input conv residual.
-            if k == 2 {
+            if k <= 2 {
                 for i in 0..4 { eprintln!("[swa] layer {i}: swa={} norm={} (EXT swa rows)", ebs.layers[i].swa, if ebs.layers[i].attn_norm >= 0 {"Y"} else {"n"}); }
                 let da = ed.arena_ptr();
                 let ba = ebs.arena_ptr();
@@ -727,7 +727,7 @@ fn vdiag(o: &Opts) {
                     eprintln!("[k2-ctx] batch vec0={} cap={} ; expected b.vec(2)=vec0+{} = {} ; decode last_out={}", ebs.batch_vec0(), ebs.batch_cap(), 2*ebs.batch_cap()*2304usize, ebs.batch_vec0() + (2*ebs.batch_cap()*2304) as u32, ed.last_out.get());
                     let b2 = unsafe { std::slice::from_raw_parts(ba.add((ebs.batch_vec0() + (2*ebs.batch_cap()*2304) as u32) as usize), 4) };
                     let b1 = unsafe { std::slice::from_raw_parts(ba.add((ebs.batch_vec0() + (ebs.batch_cap()*2304) as u32) as usize), 4) };
-                    eprintln!("[k2-vec] batch b.vec(1)row0={:.4} {:.4} {:.4} {:.4} ; b.vec(2)row0={:.4} {:.4} {:.4} {:.4}", b1[0],b1[1],b1[2],b1[3], b2[0],b2[1],b2[2],b2[3]);
+                    eprintln!("[k2-vec] k={k} batch b.vec(1)row0={:.4} {:.4} {:.4} {:.4} ; b.vec(2)row0={:.4} {:.4} {:.4} {:.4}", b1[0],b1[1],b1[2],b1[3], b2[0],b2[1],b2[2],b2[3]);
                 }
             }
             let _ = out.flush();
