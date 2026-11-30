@@ -557,11 +557,12 @@ fn vdiag(o: &Opts) {
     } else {
         batch.extend_from_slice(&g[..7]);
     }
-    eb.set_tokens(bpos, &batch);
+    let noanchor = std::env::var("INK_NOANCHOR").is_ok();
+    eb.set_tokens(bpos + if noanchor { 1 } else { 0 }, &batch[if noanchor { 1 } else { 0 }..]);
     eb.reserve((bpos + 12).max(64), true);
     eb.ensure_batch(8);
     let cb = eb.gpu.cmd();
-    eb.encode_prefill_verify(&cb, bpos, 8);
+    eb.encode_prefill_verify(&cb, bpos + if noanchor { 1 } else { 0 }, if noanchor { 7 } else { 8 });
     cb.commit(); cb.waitUntilCompleted();
     // single-row verify comparison: 8 separate t=1 verify calls (each row is the LAST -> exact path)
     let (ec, _tkc, _) = mk("c");
