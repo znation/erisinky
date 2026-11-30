@@ -254,6 +254,13 @@ inline void dot_q2k2(device const uchar * const * w, int ngroups, device const f
         const int sc_idx = hb * 8 + group;
         const int qs_idx = hb * 32 + which * 16;
         const uint shift = 2 * j;
+        // x is row-invariant: load it as float4 once, then use the components in element order (same f32 order as
+        // the scalar loop, so the result is bit-identical); the 2-bit weights come in 4-byte-aligned groups.
+        float4 xv0[4], xv1[4];
+        for (int i = 0; i < 4; ++i) {
+            xv0[i] = *(device const float4 *) (x0 + p + 4 * i);
+            xv1[i] = *(device const float4 *) (x1 + p + 4 * i);
+        }
         for (int row = 0; row < NR; ++row) {
             const device uchar * bp = w[row] + (ulong) blk * 84;
             const float d  = float(*(device const half *) (bp + 80));
@@ -262,10 +269,14 @@ inline void dot_q2k2(device const uchar * const * w, int ngroups, device const f
             const float dl = d * (sc & 0xF), ml = dm * (sc >> 4);
             const device uchar * qp = bp + 16 + qs_idx;
             float a0 = 0.0f, a1 = 0.0f;
-            for (int l = 0; l < 16; ++l) {
-                const float wq = dl * ((qp[l] >> shift) & 3) - ml;
-                a0 += wq * x0[p + l];
-                a1 += wq * x1[p + l];
+            for (int i = 0; i < 4; ++i) {
+                const uchar4 q = *(device const uchar4 *) (qp + 4 * i);
+                const float w0 = dl * ((q.x >> shift) & 3) - ml;
+                const float w1 = dl * ((q.y >> shift) & 3) - ml;
+                const float w2 = dl * ((q.z >> shift) & 3) - ml;
+                const float w3 = dl * ((q.w >> shift) & 3) - ml;
+                a0 += w0 * xv0[i].x; a0 += w1 * xv0[i].y; a0 += w2 * xv0[i].z; a0 += w3 * xv0[i].w;
+                a1 += w0 * xv1[i].x; a1 += w1 * xv1[i].y; a1 += w2 * xv1[i].z; a1 += w3 * xv1[i].w;
             }
             s0[row] += a0; s1[row] += a1;
         }
@@ -1146,6 +1157,7 @@ struct MoeArgs {
 struct UnionArgs { uint sel0, sel1, u_id, u_w0, u_w1, u_cnt, pad0, pad1; };
 kernel void k_moe_union(device float * A [[buffer(2)]], constant UnionArgs & a [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]]) {
     if (tid != 0) return;
+    for (int j = 0; j < 2 * TOPK; j++) { A[a.u_id + j] = 0; A[a.u_w0 + j] = 0; A[a.u_w1 + j] = 0; }
     uint n = 0;
     for (int r = 0; r < 2; r++) {
         const uint sel = r == 0 ? a.sel0 : a.sel1;
@@ -1221,25 +1233,10 @@ kernel void k_moe_gu2(device const uchar * W [[buffer(0)]], device const uchar *
                       constant Moe2Args & a [[buffer(5)]],
                       uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup float tw0, tw1; threadgroup int te;
-    const uint slot = tgp.y, kslot = slot & (TOPK - 1);
-    if (tid == 0) {
-        if (slot < TOPK) {
-            const int e0 = (int) A[a.sel0 + kslot];
-            float w1 = 0.0f;
-            for (int j = 0; j < TOPK; j++) if ((int) A[a.sel1 + j] == e0) { w1 = A[a.sel1 + TOPK + j]; break; }
-            te = e0; tw0 = A[a.sel0 + TOPK + kslot]; tw1 = w1;
-        } else {
-            const int e1 = (int) A[a.sel1 + kslot];
-            int skip = 0;
-            for (int j = 0; j < TOPK; j++) if ((int) A[a.sel0 + j] == e1) { skip = 1; break; }
-            te = e1; tw0 = 0.0f; tw1 = skip ? 0.0f : A[a.sel1 + TOPK + kslot];
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float w0 = tw0, w1 = tw1;
+    const uint slot = tgp.y;
+    const float w0 = A[a.u_w0 + slot], w1 = A[a.u_w1 + slot];
     if (w0 == 0.0f && w1 == 0.0f) return;
-    const int e = te;
+    const int e = (int) A[a.u_id + slot];
     const uint i = tgp.x * GU_NSG + sg;
     if (i >= FF) return;
     const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
@@ -1347,32 +1344,14 @@ kernel void k_moe_down2(device const uchar * W [[buffer(0)]], device const uchar
                         device float * CS [[buffer(4)]], constant Moe2Args & a [[buffer(5)]],
                         uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup float tw0[2 * TOPK], tw1[2 * TOPK]; threadgroup int te[2 * TOPK];
-    if (tid == 0) {
-        for (int slot = 0; slot < 2 * TOPK; slot++) {
-            const uint kslot = slot & (TOPK - 1);
-            if (slot < TOPK) {
-                const int e0 = (int) A[a.sel0 + kslot];
-                float w1 = 0.0f;
-                for (int j = 0; j < TOPK; j++) if ((int) A[a.sel1 + j] == e0) { w1 = A[a.sel1 + TOPK + j]; break; }
-                te[slot] = e0; tw0[slot] = A[a.sel0 + TOPK + kslot]; tw1[slot] = w1;
-            } else {
-                const int e1 = (int) A[a.sel1 + kslot];
-                int skip = 0;
-                for (int j = 0; j < TOPK; j++) if ((int) A[a.sel0 + j] == e1) { skip = 1; break; }
-                te[slot] = e1; tw0[slot] = 0.0f; tw1[slot] = skip ? 0.0f : A[a.sel1 + TOPK + kslot];
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
     float acc0[DN_NR] = {0, 0}, acc1[DN_NR] = {0, 0};
     for (int s = 0; s < 18; s++) {
         const int f = lane + 32 * s, slot = f / 36, b = f % 36;
-        const float w0 = tw0[slot], w1 = tw1[slot];
+        const float w0 = A[a.u_w0 + slot], w1 = A[a.u_w1 + slot];
         if (w0 == 0.0f && w1 == 0.0f) continue;
-        const int e = te[slot];
+        const int e = (int) A[a.u_id + slot];
         device const uchar * eb = wptr(W, W2, base + (ulong) e * a.dn_expert_bytes);
         if (w0 != 0.0f && w1 != 0.0f) {
             device const float4 * x40 = (device const float4 *) (A + a.act0 + slot * FF + b * 32);

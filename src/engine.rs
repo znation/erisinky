@@ -1879,6 +1879,50 @@ impl Engine {
         best
     }
 
+    /// union expert kernel in isolation: `overlap` = both rows route to the same 8 experts (one weight read serves
+    /// both rows), else 16 distinct entries. Returns GB/s over the weight bytes actually read.
+    pub fn kbench_gu2(&self, overlap: bool) -> f64 {
+        let ar = self.ar;
+        let a = self.act.borrow().contents().as_ptr() as *mut f32;
+        let mut best = 0.0f64;
+        for rep in 0..4 {
+            let cb = self.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.bind(&e);
+            let mut bytes = 0usize;
+            for l in 0..N_PHYS {
+                let ld = &self.layers[l];
+                unsafe {
+                    for k in 0..TOPK {
+                        let e0 = ((l * 7 + k * 13 + rep) % 128) as f32;
+                        let e1 = if overlap { e0 } else { ((e0 as usize + 64) % 128) as f32 };
+                        *a.add(ar.sel_log as usize + k) = e0;
+                        *a.add(ar.sel_log as usize + TOPK + k) = 0.5;
+                        *a.add(ar.sel_log as usize + 16 + k) = e1;
+                        *a.add(ar.sel_log as usize + 16 + TOPK + k) = 0.5;
+                    }
+                }
+                let ua = UnionArgs { sel0: ar.sel_log, sel1: ar.sel_log + 16, u_id: ar.u_id, u_w0: ar.u_w0, u_w1: ar.u_w1, u_cnt: ar.u_cnt, pad: [0; 2] };
+                e.pso(&self.gpu.pso("k_moe_union")); e.bytes(&ua, 5); e.dispatch((1, 1, 1), 32); e.barrier();
+                let ma = Moe2Args {
+                    u_id: ar.u_id, u_w0: ar.u_w0, u_w1: ar.u_w1, u_cnt: ar.u_cnt, sel0: ar.sel_log, sel1: ar.sel_log + 16,
+                    x0: Arena::vec(1), x1: Arena::vec(1), act0: ar.act, act1: ar.act,
+                    gu_lo: ld.gu.off as u32, gu_hi: (ld.gu.off >> 32) as u32, gu_expert_bytes: ld.gu.expert_bytes as u32, gu_row_bytes: ld.gu.row_bytes, gu_type: ld.gu.ty,
+                    dn_lo: ld.dn.off as u32, dn_hi: (ld.dn.off >> 32) as u32, dn_expert_bytes: ld.dn.expert_bytes as u32, dn_row_bytes: ld.dn.row_bytes, dn_type: ld.dn.ty,
+                    out0: Arena::vec(2), out1: Arena::vec(2), res0: Arena::vec(3) as i32, res1: Arena::vec(3) as i32, cs0: 0, cs1: 0, convw_off: ld.ffn_post_conv,
+                    beta: self.situ_beta, lbeta: self.situ_lbeta, ..Default::default()
+                };
+                e.pso(&self.gpu.pso("k_moe_gu2")); e.bytes(&ma, 5); e.dispatch((FF / 4, 2 * TOPK, 1), 128); e.barrier();
+                bytes += if overlap { TOPK } else { 2 * TOPK } * ld.gu.expert_bytes as usize;
+            }
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            if rep > 0 { best = best.max(bytes as f64 / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e9); }
+        }
+        best
+    }
+
     /// dense GEMM tiling benchmark: QKV-sized Q4_K matrices of all layers, T tokens of random activations
     pub fn kbench_gemm(&self, name: &str, bm: usize, bn: usize, t: usize) -> f64 {
         self.ensure_batch(self.chunk);
@@ -2656,6 +2700,8 @@ impl Engine {
             cs0: cs(0) + ((2 * NKV * HD + E) * 3) as u32, cs1: cs(1) + ((2 * NKV * HD + E) * 3) as u32,
             convw_off: l.ffn_post_conv, beta: self.situ_beta, lbeta: self.situ_lbeta, pad: [0; 2],
         };
+        let ua = UnionArgs { sel0: sel_at(0), sel1: sel_at(1), u_id: ar.u_id, u_w0: ar.u_w0, u_w1: ar.u_w1, u_cnt: ar.u_cnt, pad: [0; 2] };
+        self.go(e, C_GU, "k_moe_union", &ua, (1, 1, 1), 32);
         self.go(e, C_GU, "k_moe_gu2", &ma, (FF / 4, 2 * TOPK, 1), 128);
         self.go(e, C_DOWN, "k_moe_down2", &ma, (E / 4, 1, 1), 64);
         self.last_out.set(out); self.last_mid.set(mid);

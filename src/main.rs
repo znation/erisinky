@@ -325,6 +325,7 @@ fn debug(o: &Opts) {
 /// K/V, conv state and attention. Reports aggregate and per-stream throughput.
 fn duo(o: &Opts) {
     let eng = Engine::load_seq(&o.model, o.ctx, false, 2);
+    if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); }
     let tk = Tokenizer::load(&eng.g);
     let text = [if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) },
                 if o.raw { o.prompt2.clone() } else { first_turn(o, &o.prompt2) }];
@@ -575,6 +576,11 @@ fn main() {
 
             println!("k_moe_gu   (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_gu", (engine::FF / 4, 8), 128));
             println!("k_moe_down (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_down", (engine::E / 4, 1), 64));
+            let l0 = &eng.layers[0];
+            println!("layer0 gu: type {} expert_bytes {} row_bytes {} | dn: type {} expert_bytes {} row_bytes {}",
+                     l0.gu.ty, l0.gu.expert_bytes, l0.gu.row_bytes, l0.dn.ty, l0.dn.expert_bytes, l0.dn.row_bytes);
+            println!("k_moe_gu2  overlap: {:6.1} GB/s, disjoint: {:6.1} GB/s", eng.kbench_gu2(true), eng.kbench_gu2(false));
+            println!("k_moe_gu2  overlap: {:6.1} GB/s, disjoint: {:6.1} GB/s", eng.kbench_gu2(true), eng.kbench_gu2(false));
         }
         "kgemm" => {
             let eng = Engine::load(&o.model, 4096);
