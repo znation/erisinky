@@ -2523,6 +2523,7 @@ impl Engine {
                 eprintln!("[dhid] b visit={n} ip={ip} p0={p0} off={off}: {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}", v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7]);
             }
         }
+        self.done.set(self.done.get() + 1);
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
