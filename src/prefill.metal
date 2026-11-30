@@ -1084,6 +1084,14 @@ kernel void k_mix_b(device const uchar * PB [[buffer(1)]], device float * A [[bu
             float4 o = 0;
             #pragma unroll
             for (int i = 0; i < NS; i++) o += al[q][i] * v[i];
+            if (J.dbg_off >= 0 && tok == 0 && q == 0 && k == 0) {
+                A[J.dbg_off + 0] = float(NS); A[J.dbg_off + 1] = float(NQ);
+                A[J.dbg_off + 2] = S[0][0].x; A[J.dbg_off + 3] = S[0][0].y; A[J.dbg_off + 4] = S[0][0].z;
+                A[J.dbg_off + 5] = G[0][0]; A[J.dbg_off + 6] = D[0][0];
+                A[J.dbg_off + 7] = al[0][0];
+                A[J.dbg_off + 8] = o.x; A[J.dbg_off + 9] = o.y;
+                A[J.dbg_off + 16] = float(lane + 1000);
+            }
             #pragma unroll
             for (int c2 = 0; c2 < 3; c2++) {
                 if (J.ncopy[q][c2] >= 0) ((device float4 *) (A + J.ncopy[q][c2] + toff))[k] = o * rn[q];

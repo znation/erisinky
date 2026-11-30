@@ -234,7 +234,7 @@ kernel void k_embed(device const uchar * W [[buffer(0)]], device const uchar * P
 // hcopy / hout: fp16 destinations of the batched kernel (normalized copies with row stride hstride halves; (normed) outputs
 // with row stride E halves). nof32 bit q: output q is only wanted in fp16.
 struct MixJob { uint nS, nQ; uint s_off[6]; int q_off; uint out_off[4]; int norm_off[4]; float eps; uint tstride; int ncopy[4][3]; uint pad_t;
-                int hcopy[4][3]; int hout[4]; uint hstride, nof32; };
+                int hcopy[4][3]; int hout[4]; uint hstride, nof32; int dbg_off; };
 
 kernel void k_mix(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant MixJob * jobs [[buffer(5)]],
                   uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
@@ -291,6 +291,14 @@ kernel void k_mix(device const uchar * PB [[buffer(1)]], device float * A [[buff
             for (uint i = 0; i < 6; i++) sc[i] = sc[i] / den * rr[i];
             #pragma unroll
             for (int k = 0; k < 3; k++) { float acc = 0; for (uint i = 0; i < 6; i++) acc += sc[i] * s[i][k]; o[q][k] = acc; }
+            if (J.dbg_off >= 0 && tgp.y == 0 && q == 0) {
+                A[J.dbg_off + 0] = float(nS); A[J.dbg_off + 1] = float(nQ);
+                A[J.dbg_off + 2] = s[0][0]; A[J.dbg_off + 3] = s[0][1]; A[J.dbg_off + 4] = s[0][2];
+                A[J.dbg_off + 5] = sc[0]; A[J.dbg_off + 6] = den;
+                A[J.dbg_off + 7] = o[0][0]; A[J.dbg_off + 8] = o[0][1]; A[J.dbg_off + 9] = o[0][2];
+                A[J.dbg_off + 16] = float(tgp.x);
+                A[J.dbg_off + 17] = s[1][0];
+            }
         }
     }
     const uint nOut = J.q_off < 0 ? 1 : nQ;

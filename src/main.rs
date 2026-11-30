@@ -537,6 +537,7 @@ fn vdiag(o: &Opts) {
                 let fmt = |s: &[f32]| s.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(",");
                 eprintln!("[cs-prefill-d] c=0: [{}]", fmt(rd(ed.cs_ptr(), 0)));
             }
+            if std::env::var("INK_MIXDBG").is_ok() && k == 1 { ed.mix_dbg.set(ed.ar.kdyn as i32); }
             ed.stop.set(k);
             ed.gen_reserve(lenb - 1);
             ed.step(lenb - 1, true, true).waitUntilCompleted();
@@ -563,12 +564,19 @@ fn vdiag(o: &Opts) {
             ebs.reserve(lenb + 12, true);
             ebs.ensure_batch(8);
             eprintln!("[bisect-dbg] k={k} PRE-verify last_out={} last_mid={} (after prefill)", ebs.last_out.get(), ebs.last_mid.get());
+            if std::env::var("INK_MIXDBG").is_ok() && k == 1 { ebs.mix_dbg.set(ebs.batch_kdyn() as i32); }
             ebs.stop.set(k);
             ebs.reset_done();
             let cb = ebs.gpu.cmd();
             ebs.encode_prefill_verify(&cb, lenb - 1, 8);
             cb.commit(); cb.waitUntilCompleted();
             {
+                if std::env::var("INK_MIXDBG").is_ok() {
+                    let f32v = |da: *const f32, off: usize, n: usize| unsafe { std::slice::from_raw_parts(da.add(off), n) };
+                    let show = |tag: &str, v: &[f32]| eprintln!("[{tag}] {}", v.iter().map(|x| format!("{x:.4}")).collect::<Vec<_>>().join(" "));
+                    show("mix-d", &f32v(ed.arena_ptr(), ed.ar.kdyn as usize, 18));
+                    show("mix-b", &f32v(ebs.arena_ptr(), ebs.batch_kdyn() as usize, 18));
+                }
                 // final hidden from the PARTIAL chain: decode ar.fout vs verify vlog row 0 (8*vp..8*vp+E floats)
                 let da = ed.arena_ptr();
                 let fout = unsafe { std::slice::from_raw_parts(da.add(ed.ar.fout as usize), 2304) };

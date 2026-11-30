@@ -123,7 +123,7 @@ pub(crate) struct EmbedArgs { pub emb_lo: u32, pub emb_hi: u32, pub row_bytes: u
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct MixJob { pub n_s: u32, pub n_q: u32, pub s_off: [u32; 6], pub q_off: i32, pub out_off: [u32; 4], pub norm_off: [i32; 4], pub eps: f32, pub tstride: u32, pub ncopy: [[i32; 3]; 4], pub ntok: u32,
-                 pub hcopy: [[i32; 3]; 4], pub hout: [i32; 4], pub hstride: u32, pub nof32: u32 }
+                 pub hcopy: [[i32; 3]; 4], pub hout: [i32; 4], pub hstride: u32, pub nof32: u32, pub dbg_off: i32 }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct Seg {
@@ -426,6 +426,7 @@ pub struct Engine {
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
     pub stop: std::cell::Cell<usize>, done: std::cell::Cell<usize>, pub last_out: std::cell::Cell<usize>, pub last_mid: std::cell::Cell<usize>,
+    pub mix_dbg: std::cell::Cell<i32>,
     pub max_ctx: usize,
     pub n_vocab: usize,
     // ---- lanes: independent sequences sharing the weights (batched decode, see `encode_step_batch`)
@@ -609,7 +610,7 @@ impl Engine {
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
-            skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
+            skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0), mix_dbg: std::cell::Cell::new(-1),
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx, n_vocab,
             taps: std::cell::RefCell::new(None), taps_rows: std::cell::Cell::new(1),
@@ -1383,6 +1384,8 @@ impl Engine {
     pub fn batch_inp0(&self) -> u32 { self.ba.get().inp[0] }
     pub fn batch_q(&self) -> u32 { self.ba.get().q }
     pub fn batch_xh0(&self) -> u32 { self.ba.get().xh[0] }
+    pub fn batch_wo_y(&self) -> u32 { self.ba.get().wo_y }
+    pub fn batch_kdyn(&self) -> u32 { self.ba.get().kdyn }
     /// dev only (vdiag): read pointer into the swa KV scratch (buffer 3)
     pub fn kv_swa_ptr(&self) -> *const u8 { self.kv_swa.borrow().contents().as_ptr() as *const u8 }
     /// dev only (vdiag): the conv-state buffer (buffer 4, CS)
@@ -1956,7 +1959,7 @@ impl Engine {
         self.mix_job_off(&offs, q_off, n_q, outs, norms, 0)
     }
     pub(crate) fn mix_job_off(&self, states: &[u32], q_off: i32, n_q: u32, outs: &[u32], norms: &[i32], tstride: u32) -> MixJob {
-        let mut j = MixJob { n_s: states.len() as u32, n_q, q_off, eps: self.eps, tstride, ..Default::default() };
+        let mut j = MixJob { n_s: states.len() as u32, n_q, q_off, eps: self.eps, tstride, dbg_off: self.mix_dbg.get(), ..Default::default() };
         assert!(states.len() <= 6);
         for (i, &s) in states.iter().enumerate() { j.s_off[i] = s; }
         for i in 0..4 { j.norm_off[i] = -1; j.ncopy[i] = [-1; 3]; j.hcopy[i] = [-1; 3]; j.hout[i] = -1; }
