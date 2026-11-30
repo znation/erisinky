@@ -1567,10 +1567,8 @@ kernel void k_moe_gu4(device const uchar * W [[buffer(0)]], device const uchar *
     }
 }
 
-template <int NR> inline void down_rows2_q2(device const uchar * eb, uint row0, uint row_bytes, int b,
-    thread const float4 * x0, thread const float4 * x1, float w0, float w1, thread float * a0, thread float * a1);
-template <int NR> inline void down_rows1_q2(device const uchar * eb, uint row0, uint row_bytes, int b,
-    thread const float4 * x0, float w0, thread float * a0);
+template <int NR> inline void down_rows1_q2(device const uchar *, uint, uint, int, thread const float4 *, float, thread float *);
+template <int NR> inline void down_rows2_q2(device const uchar *, uint, uint, int, thread const float4 *, thread const float4 *, float, float, thread float *, thread float *);
 
 kernel void k_moe_down4_q2(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                            device float * CS [[buffer(4)]], constant Moe4Args & a [[buffer(5)]], uint tg [[threadgroup_position_in_grid]],
@@ -1593,21 +1591,21 @@ kernel void k_moe_down4_q2(device const uchar * W [[buffer(0)]], device const uc
         #define DN2(i, j, ai, aj) do { DNX(i); DNX(j); \
                                        down_rows2_q2<DN_NR>(eb, row0, a.dn_row_bytes, b, xv##i, xv##j, w##i, w##j, ai, aj); } while (0)
         switch (m) {
-        case 1: DN1(0, acc0); break;
-        case 2: DN1(1, acc1); break;
-        case 3: DN2(0, 1, acc0, acc1); break;
-        case 4: DN1(2, acc2); break;
-        case 5: DN2(0, 2, acc0, acc2); break;
-        case 6: DN2(1, 2, acc1, acc2); break;
-        case 7: DN2(0, 1, acc0, acc1); DN1(2, acc2); break;
-        case 8: DN1(3, acc3); break;
-        case 9: DN2(0, 3, acc0, acc3); break;
-        case 10: DN2(1, 3, acc1, acc3); break;
-        case 11: DN2(0, 1, acc0, acc1); DN1(3, acc3); break;
-        case 12: DN2(2, 3, acc2, acc3); break;
-        case 13: DN2(0, 2, acc0, acc2); DN1(3, acc3); break;
-        case 14: DN2(1, 2, acc1, acc2); DN1(3, acc3); break;
-        default: DN2(0, 1, acc0, acc1); DN2(2, 3, acc2, acc3); break;
+        case 1: { DN1(0, acc0); break; }
+        case 2: { DN1(1, acc1); break; }
+        case 3: { DN2(0, 1, acc0, acc1); break; }
+        case 4: { DN1(2, acc2); break; }
+        case 5: { DN2(0, 2, acc0, acc2); break; }
+        case 6: { DN2(1, 2, acc1, acc2); break; }
+        case 7: { DN2(0, 1, acc0, acc1); DN1(2, acc2); break; }
+        case 8: { DN1(3, acc3); break; }
+        case 9: { DN2(0, 3, acc0, acc3); break; }
+        case 10: { DN2(1, 3, acc1, acc3); break; }
+        case 11: { DN2(0, 1, acc0, acc1); DN1(3, acc3); break; }
+        case 12: { DN2(2, 3, acc2, acc3); break; }
+        case 13: { DN2(0, 2, acc0, acc2); DN1(3, acc3); break; }
+        case 14: { DN2(1, 2, acc1, acc2); DN1(3, acc3); break; }
+        default: { DN2(0, 1, acc0, acc1); DN2(2, 3, acc2, acc3); break; }
         }
         #undef DN1
         #undef DN2
