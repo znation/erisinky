@@ -309,7 +309,7 @@ fn lane_done(l: &Lane, ctx: usize) -> bool {
 /// Feed a prompt into a lane. `base` tokens are already in its K/V cache.
 fn prefill(eng: &Engine, lane: &mut Lane, li: usize, toks: &[u32]) -> Result<u32, String> {
     eng.ensure_batch(PF_CHUNK.min(eng.chunk));
-    eng.reset_counters();
+    eng.reset_seq(li);
     lane.tokens = toks.to_vec();
     lane.pos = 0;
     eng.set_tokens_seq(li, 0, toks);
@@ -364,7 +364,6 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
     let _ = ready.send(Ok(eng.max_ctx));
     let mut queue: VecDeque<Job> = Default::default();
     let mut tick = 0u64;
-    let mut batch_decoding = false;
 
     loop {
         while let Ok(j) = jobs.try_recv() { queue.push_back(j); }
@@ -373,19 +372,8 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
             while let Ok(j) = jobs.try_recv() { queue.push_back(j); }
         }
 
-        // ---- admission is a batch boundary: prefill only while no lane is decoding.
-        // Prefilling a new lane after a batched decode step wedges the Metal command
-        // buffer on M1, so a request that arrives during a batch waits for the next one.
-        if lanes.iter().all(|l| l.act.is_none()) {
-            if !queue.is_empty() {
-                // coalesce requests that arrive within the same instant into one batch
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                while let Ok(j) = jobs.try_recv() { queue.push_back(j); }
-                batch_decoding = false;
-                eng.reset();
-            }
-        }
-        while !batch_decoding && !queue.is_empty() && lanes.iter().any(|l| l.act.is_none()) {
+        // ---- continuous admission: prefill a new lane while the others decode
+        while !queue.is_empty() && lanes.iter().any(|l| l.act.is_none()) {
             let job = queue.pop_front().unwrap();
             tick += 1;
             let t0 = Instant::now();
@@ -442,7 +430,6 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
                 maxpos = maxpos.max(pos[i]);
             }
             if active > 0 {
-                batch_decoding = true;
                 // One active lane uses the single-query prefill path (it is much faster than a four-row
                 // step whose other three rows are parked). Two or more use the batched step.
                 let (li1, p1) = lanes.iter().enumerate().find(|(_, l)| l.act.as_ref().is_some_and(|a| !a.ended && !a.gone && a.gen.len() < a.max && l.pos + 1 < o.ctx))
@@ -450,7 +437,6 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
                 let cb = eng.gpu.cmd();
                 if active == 1 {
                     eng.ensure_batch(PF_CHUNK.min(eng.chunk));
-                    eng.reset_counters();
                     eng.encode_prefill_seq(&cb, li1, p1, 1, true, true);
                 } else {
                     // The four-row step needs the decode arena only. Releasing the prefill arena

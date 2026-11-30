@@ -1350,9 +1350,17 @@ impl Engine {
         }
     }
 
-    /// Clear the atomic completion counters. Prefill after a mixed prefill/decode history needs this.
-    pub fn reset_counters(&self) {
-        unsafe { std::ptr::write_bytes(self.ctr.contents().as_ptr() as *mut u8, 0, self.ctr.length()); }
+
+    /// Clear one sequence's conv state. K/V is overwritten by the next prefill; zeroing the
+    /// whole K/V cache here costs a multi-second Metal page stall on a 16 GB M1.
+    pub fn reset_seq(&self, seq: usize) {
+        assert!(seq < self.nseq);
+        let cs = self.cs.length() / self.nseq;
+        let hist = self.cs_hist.length() / self.nseq;
+        unsafe {
+            std::ptr::write_bytes((self.cs.contents().as_ptr() as *mut u8).add(seq * cs), 0, cs);
+            std::ptr::write_bytes((self.cs_hist.contents().as_ptr() as *mut u8).add(seq * hist), 0, hist);
+        }
     }
 
     pub fn set_tokens(&self, start: usize, toks: &[u32]) { self.set_tokens_seq(0, start, toks); }
