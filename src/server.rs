@@ -330,8 +330,9 @@ impl PfChunk {
         }
         PfChunk { on, want, headroom }
     }
-    /// Chunk for a prefill admitted while `busy` other lanes are decoding.
-    fn pick(&self, eng: &Engine, busy: usize) -> usize {
+    /// Chunk for a prefill admitted while `busy` other lanes are decoding. `reserve` is the CPU memory the lanes'
+    /// prompt checkpoints hold (now and after this prefill), which shares the machine with the Metal working set.
+    fn pick(&self, eng: &Engine, busy: usize, reserve: u64) -> usize {
         let base = PF_CHUNK.min(eng.chunk);
         if !self.on || self.want <= base { return base; }
         let cap = match busy { 0 | 1 => self.want, 2 => (self.want * 3 / 4).max(base), _ => base };
@@ -339,21 +340,20 @@ impl PfChunk {
         let mut c = base;
         while c + 64 <= cap {
             c += 64;
-            if self.fits(eng, c) { best = c; }
+            if self.fits(eng, c, reserve) { best = c; }
         }
         if std::env::var("INK_PREFILL_DEBUG").is_ok() && best > base {
-            eprintln!("[prefill] busy={busy} chunk={best} of cap {cap}: {} MiB arena, gpu {:.2} of {:.2} GiB, footprint {:.2} GiB",
-                      eng.batch_bytes(best) >> 20, eng.gpu.allocated() as f64 / (1u64 << 30) as f64,
-                      eng.gpu.working_set() as f64 / (1u64 << 30) as f64, crate::metal::process_footprint() as f64 / (1u64 << 30) as f64);
+            eprintln!("[prefill] busy={busy} chunk={best} of cap {cap}: {} MiB arena + {} MiB checkpoints, gpu {:.2} of {:.2} GiB",
+                      eng.batch_bytes(best) >> 20, reserve >> 20,
+                      eng.gpu.allocated() as f64 / (1u64 << 30) as f64, eng.gpu.working_set() as f64 / (1u64 << 30) as f64);
         }
         best
     }
-    /// Would a batch arena of `t` tokens fit? The current arena is already part of `used`; `ensure_batch` allocates the
-    /// new buffer before dropping the old one, so the peak adds the whole new arena. Both the driver's allocation count
-    /// and the process footprint matter (the four lanes' prompt checkpoints live outside Metal).
-    fn fits(&self, eng: &Engine, t: usize) -> bool {
-        let used = eng.gpu.allocated().max(crate::metal::process_footprint());
-        used + eng.batch_bytes(t) as u64 + self.headroom <= eng.gpu.working_set()
+    /// Would a batch arena of `t` tokens fit? The current arena is already part of the driver's allocation count;
+    /// `ensure_batch` allocates the new buffer before dropping the old one, so the peak adds the whole new arena.
+    /// Prompt checkpoints live outside Metal but in the same unified memory, so they count against the same budget.
+    fn fits(&self, eng: &Engine, t: usize, reserve: u64) -> bool {
+        eng.gpu.allocated() + reserve + eng.batch_bytes(t) as u64 + self.headroom <= eng.gpu.working_set()
     }
 }
 
@@ -401,8 +401,8 @@ fn lane_done(l: &Lane, ctx: usize) -> bool {
 
 /// Feed a prompt into a lane. `base` tokens are already in its K/V cache and the caller has
 /// restored the conv state for exactly that prefix. Snapshots are taken after the prefill chunks.
-fn prefill(eng: &Engine, pf: &PfChunk, lane: &mut Lane, li: usize, toks: &[u32], base: usize, snap_at: usize, busy: usize) -> Result<u32, String> {
-    let chunk = pf.pick(eng, busy).min(eng.chunk);
+fn prefill(eng: &Engine, pf: &PfChunk, lane: &mut Lane, li: usize, toks: &[u32], base: usize, snap_at: usize, busy: usize, reserve: u64) -> Result<u32, String> {
+    let chunk = pf.pick(eng, busy, reserve).min(eng.chunk);
     eng.ensure_batch(chunk);
     lane.tokens = toks.to_vec();
     lane.pos = base;
@@ -526,6 +526,10 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
                           lanes.iter().map(|l| l.checkpoints.iter().map(|c| (c.len, format!("{:x}", ckpt_hash(&c.cs) & 0xffff))).collect::<Vec<_>>()).collect::<Vec<_>>());
             }
             let busy = lanes.iter().enumerate().filter(|&(i, l)| i != li && l.act.is_some()).count();
+            // CPU memory the prompt checkpoints hold: the live ones plus the ones this prefill will save (the
+            // system-prefix snapshot and the post-prompt one). They live beside the K/V caches in unified memory.
+            let mut reserve: u64 = lanes.iter().flat_map(|l| l.checkpoints.iter()).map(|c| (c.cs.len() + c.swa.len()) as u64).sum();
+            reserve += eng.checkpoint_bytes() as u64 * if sys_n > 0 && sys_n < n { 2 } else { 1 };
             let lane = &mut lanes[li];
             lane.used = tick;
             if let (Some(src), Some((cs, swa))) = (best_src, ckpt) {
@@ -540,7 +544,7 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
                 lane.checkpoints.clear();
             }
             let tp = Instant::now();
-            let first = match prefill(&eng, &pf, lane, li, &toks, base, sys_n, busy) {
+            let first = match prefill(&eng, &pf, lane, li, &toks, base, sys_n, busy, reserve) {
                 Ok(t) => t,
                 Err(e) => {
                     lane.tokens = vec![dummy]; lane.pos = 0; lane.checkpoints.clear();
