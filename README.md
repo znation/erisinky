@@ -196,7 +196,7 @@ floor at the measured ~290 GB/s is ~11 ms/token. The engine runs at ~15.9 ms; ll
   decode attention (`k_attn_q1_2`), and per-sequence K/V, conv state and routing. The MoE is the union-expert path by
   default: the union list is built once per layer, and the dual-row gate/up kernel reads each shared expert's weights
   once for both rows with vectorized float4 activation loads (same f32 summation order). Measured in one session:
-  **28.4 vs 26.1 t/s at 1k** and **27.1 vs 24.9 at 2x32k** for the same prompt, byte-identical streams. The duo benchmark
+  **29.2 vs 26.6 t/s at 1k** and **29.4 vs 26.4 at 2x32k** for the same prompt, byte-identical streams. The duo benchmark
   uses the same prompt twice, so its rows share all 8 experts; with unrelated prompts the shared count is ~1 and the paths
   are within noise (25.8 vs 26.0 t/s at 1k). `INK_DUO_PER_ROW=1` selects the old per-row MoE.
   `INK_DUO_ATTN1=1` selects the old per-row attention; two-row attention is exact and neutral

@@ -85,7 +85,7 @@ pub const KERNELS: &[&str] = &[
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
     "k_probe", "k_probe2", "k_dot_probe", "k_down_probe", "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_attn_b8", "k_attn_b1", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
-    "k_touch", "k_mv2", "k_moe_union", "k_moe_gu2", "k_moe_down2", "k_attn_q1_2", "k_attn_combine2",
+    "k_touch", "k_mv2", "k_moe_union", "k_moe_gu2", "k_moe_down2", "k_moe_down2_q2", "k_attn_q1_2", "k_attn_combine2",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -2703,7 +2703,7 @@ impl Engine {
         let ua = UnionArgs { sel0: sel_at(0), sel1: sel_at(1), u_id: ar.u_id, u_w0: ar.u_w0, u_w1: ar.u_w1, u_cnt: ar.u_cnt, pad: [0; 2] };
         self.go(e, C_GU, "k_moe_union", &ua, (1, 1, 1), 32);
         self.go(e, C_GU, "k_moe_gu2", &ma, (FF / 4, 2 * TOPK, 1), 128);
-        self.go(e, C_DOWN, "k_moe_down2", &ma, (E / 4, 1, 1), 64);
+        self.go(e, C_DOWN, if l.dn.ty == 42 { "k_moe_down2_q2" } else { "k_moe_down2" }, &ma, (E / 4, 1, 1), 64);
         self.last_out.set(out); self.last_mid.set(mid);
         out
     }

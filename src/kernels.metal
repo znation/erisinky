@@ -1340,6 +1340,90 @@ inline void down_rows2(device const uchar * eb, uint row0, uint row_bytes, uint 
     }
 }
 
+
+template <int NR>
+inline void down_rows2_q2(device const uchar * eb, uint row0, uint row_bytes, int b,
+                          thread const float4 * x0, thread const float4 * x1, float w0, float w1,
+                          thread float * a0, thread float * a1) {
+    for (int rr = 0; rr < NR; rr++) {
+        device const uchar * rowp = eb + (ulong) (row0 + rr) * row_bytes;
+        const device uchar * bp = rowp + (ulong) (b / 2) * 18;
+        const float d = float(*(device const half *) bp);
+        const device uchar * qp = bp + 2 + (b % 2) * 8;
+        const uchar4 qa = *(device const uchar4 *) qp;
+        const uchar4 qb = *(device const uchar4 *) (qp + 4);
+        const uchar q[8] = { qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w };
+        float s0 = 0, s1 = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uchar v = q[i];
+            const float4 qf = float4((int) (v & 3) - 1, (int) ((v >> 2) & 3) - 1,
+                                     (int) ((v >> 4) & 3) - 1, (int) ((v >> 6) & 3) - 1);
+            s0 += dot(x0[i], qf);
+            s1 += dot(x1[i], qf);
+        }
+        a0[rr] += w0 * s0 * d;
+        a1[rr] += w1 * s1 * d;
+    }
+}
+
+kernel void k_moe_down2_q2(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
+                           device float * CS [[buffer(4)]], constant Moe2Args & a [[buffer(5)]],
+                           uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row0 = (tg * DN_NSG + sg) * DN_NR;
+    const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
+    const uint cnt = (uint) A[a.u_cnt];
+    float acc0[DN_NR] = {0, 0}, acc1[DN_NR] = {0, 0};
+    for (int s = 0; s < 18; s++) {
+        const int f = lane + 32 * s, slot = f / 36, b = f % 36;
+        if (slot >= (int) cnt) continue;
+        const float w0 = A[a.u_w0 + slot], w1 = A[a.u_w1 + slot];
+        if (w0 == 0.0f || w1 == 0.0f) {
+            if (w0 == 0.0f && w1 == 0.0f) continue;
+            const int e = (int) A[a.u_id + slot];
+            device const uchar * eb = wptr(W, W2, base + (ulong) e * a.dn_expert_bytes);
+            if (w0 != 0.0f) {
+                device const float4 * x0 = (device const float4 *) (A + a.act0 + slot * FF + b * 32);
+                float4 xv[8]; for (int i = 0; i < 8; i++) xv[i] = x0[i];
+                down_rows<DN_NR>(eb, row0, a.dn_row_bytes, 42, b, xv, w0, acc0);
+            } else {
+                device const float4 * x1 = (device const float4 *) (A + a.act1 + slot * FF + b * 32);
+                float4 xv[8]; for (int i = 0; i < 8; i++) xv[i] = x1[i];
+                down_rows<DN_NR>(eb, row0, a.dn_row_bytes, 42, b, xv, w1, acc1);
+            }
+            continue;
+        }
+        const int e = (int) A[a.u_id + slot];
+        device const uchar * eb = wptr(W, W2, base + (ulong) e * a.dn_expert_bytes);
+        device const float4 * x40 = (device const float4 *) (A + a.act0 + slot * FF + b * 32);
+        device const float4 * x41 = (device const float4 *) (A + a.act1 + slot * FF + b * 32);
+        float4 x0[8], x1[8];
+        for (int i = 0; i < 8; i++) { x0[i] = x40[i]; x1[i] = x41[i]; }
+        down_rows2_q2<DN_NR>(eb, row0, a.dn_row_bytes, b, x0, x1, w0, w1, acc0, acc1);
+    }
+    for (int rr = 0; rr < DN_NR; rr++) {
+        const float y0 = simd_sum(acc0[rr]), y1 = simd_sum(acc1[rr]);
+        if (lane == 0) {
+            const uint row = row0 + rr;
+            device const float * w = (device const float *) (PB + a.convw_off) + row * 4;
+            {
+                device float * h = CS + a.cs0 + row * 3;
+                const float h0 = h[0], h1 = h[1], h2 = h[2];
+                const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y0;
+                h[0] = h1; h[1] = h2; h[2] = y0;
+                A[a.out0 + row] = A[a.res0 + row] + (y0 + conv) * 0.4472135954999579f;
+            }
+            {
+                device float * h = CS + a.cs1 + row * 3;
+                const float h0 = h[0], h1 = h[1], h2 = h[2];
+                const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y1;
+                h[0] = h1; h[1] = h2; h[2] = y1;
+                A[a.out1 + row] = A[a.res1 + row] + (y1 + conv) * 0.4472135954999579f;
+            }
+        }
+    }
+}
+
 kernel void k_moe_down2(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                         device float * CS [[buffer(4)]], constant Moe2Args & a [[buffer(5)]],
                         uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
