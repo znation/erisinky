@@ -537,7 +537,7 @@ fn vdiag(o: &Opts) {
                 let fmt = |s: &[f32]| s.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(",");
                 eprintln!("[cs-prefill-d] c=0: [{}]", fmt(rd(ed.cs_ptr(), 0)));
             }
-            if std::env::var("INK_MIXDBG").is_ok() && k == 1 { ed.mix_dbg.set(ed.ar.kdyn as i32); }
+            if std::env::var("INK_MIXDBG").is_ok() { ed.mix_dbg.set(ed.ar.kdyn as i32); }
             ed.stop.set(k);
             ed.gen_reserve(lenb - 1);
             ed.step(lenb - 1, true, true).waitUntilCompleted();

@@ -2075,7 +2075,8 @@ impl Engine {
         let e = &cx.e;
         if logits {
             let mut st = blocks.clone(); st.push(cur);
-            let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
+            let mut j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]); j.dbg_off = -1;
+            j.dbg_off = -1;
             self.mix(e, C_OMIX, &[j]);
             // DSpark tap: the normalised final hidden row (visit 48)
             self.tap(e, ar.fout, 3, 1, E as u32);
@@ -2252,14 +2253,14 @@ impl Engine {
         // ---- FFN input: depth mix (+ control) -> normalized
         let mut st = blocks.clone(); st.push(mid);
         let x_off = if let Some(lw) = ctl {
-            let mut jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[]);
+            let mut jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[]); jf.dbg_off = -1;
             jf.ncopy[0][0] = ar.cat[3] as i32;
             self.mix(e, C_MIXF, &[jf]);
             self.ctrl_dec(e, &[CtrlJob { u_off: ar.fin, m_off: ar.msg[3], d_off: lw.down[3], out_off: ar.ctrlg[3], gain_off: lw.gain[3],
                                          forget_off: lw.forget[3], res_out: ar.finc, ss_off: ar.ssp[3], norm_w: l.ffn_norm as i32, ctr: 11 }]);
             ar.finc
         } else {
-            self.mix(e, C_MIXF, &[self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[l.ffn_norm as i32])]);
+            { let mut j = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[l.ffn_norm as i32]); j.dbg_off = -1; self.mix(e, C_MIXF, &[j]); }
             ar.fin
         };
         // ---- router with fused top-k (last threadgroup)
@@ -2453,7 +2454,7 @@ impl Engine {
             // final depth-mix for EVERY row -> b.wo_y (the batch arena's spare [t][E] region)
             let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
             st.push(b.vec(cur));
-            let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[b.wo_y], &[self.output_norm as i32], es);
+            let mut j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[b.wo_y], &[self.output_norm as i32], es); j.dbg_off = -1;
             self.mix_t(&e, C_OMIX, &[j], t);
             // tap48 (normalised final row) for all rows
             self.tap(&e, b.wo_y, 3, t, es);
@@ -2486,7 +2487,7 @@ impl Engine {
             if self.taps.borrow().is_some() {
                 let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
                 st.push(b.vec(cur));
-                let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[b.wo_y], &[self.output_norm as i32], es);
+                let mut j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[b.wo_y], &[self.output_norm as i32], es); j.dbg_off = -1;
                 self.mix_t(&e, C_OMIX, &[j], t);
                 self.tap(&e, b.wo_y, 3, t, es);
             }
@@ -2495,7 +2496,7 @@ impl Engine {
                 let last = ((t - 1) * E) as u32;
                 let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
                 st.push(b.vec(cur) + last);
-                let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
+                let mut j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0); j.dbg_off = -1;
                 self.mix(&e, C_OMIX, &[j]);
                 self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
                 if argmax {
@@ -2697,14 +2698,14 @@ impl Engine {
         // ---- FFN input
         let mut st: Vec<u32> = blocks.iter().map(|&v| sh(vo(v), E)).collect(); st.push(sh(vo(mid), E));
         let x = if let Some(lw) = ctl {
-            let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[], es);
+            let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[], es); jf.dbg_off = -1;
             if self.hgemm { jf.hcopy[0][0] = b.cath[3] as i32; } else { jf.ncopy[0][0] = b.cat_u[3] as i32; }
             self.mix_t(e, C_MIXF, &[jf], t);
             let ho: Vec<(u32, bool)> = if self.hgemm { vec![(b.fh, rth)] } else { vec![] };
             self.ctrl_b(e, lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], t, &ho);
             b.finc
         } else {
-            let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[sh(b.fin, E)], &[l.ffn_norm as i32], es);
+            let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[sh(b.fin, E)], &[l.ffn_norm as i32], es); jf.dbg_off = -1;
             if self.hgemm { jf.hout[0] = sh(b.fh, E / 2) as i32; jf.nof32 = rth as u32; }
             self.mix_t(e, C_MIXF, &[jf], n);
             b.fin
