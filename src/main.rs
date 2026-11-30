@@ -1223,6 +1223,13 @@ fn main() {
         "prof" => prof(&o),
         "routes" => routes(&o),
         "tapsdump" => tapsdump(&o),
+        // render an OpenAI-style request JSON ({"messages":[...],"tools":[...],"reasoning_effort":...}) to the
+        // model's exact chat-template prompt text, using the SAME renderer as `serve` — for faithful corpora.
+        "render" => {
+            let req: serde_json::Value = serde_json::from_str(&o.prompt).expect("render: --file/-f must be a JSON request");
+            let de = if o.default_effort.is_empty() { None } else { Some(o.default_effort.as_str()) };
+            match inkling::server::render(&req, de) { Ok(s) => print!("{s}"), Err(e) => { eprintln!("render: {e}"); std::process::exit(1); } }
+        }
         "gvmeta" => gvmeta(&o),
         "vdiag" => vdiag(&o),
         "vcost" => vcost(&o),
