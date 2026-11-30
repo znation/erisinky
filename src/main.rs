@@ -724,6 +724,10 @@ fn vdiag(o: &Opts) {
                         let brd = unsafe { std::slice::from_raw_parts(ba.add(v0 + r * engine::E), 4) };
                         eprintln!("[k2-xin] batch inp0 row{r}: {:.4} {:.4} {:.4} {:.4}", brd[0],brd[1],brd[2],brd[3]);
                     }
+                    eprintln!("[k2-ctx] batch vec0={} cap={} ; expected b.vec(2)=vec0+{} = {} ; decode last_out={}", ebs.batch_vec0(), ebs.batch_cap(), 2*ebs.batch_cap()*2304usize, ebs.batch_vec0() + (2*ebs.batch_cap()*2304) as u32, ed.last_out.get());
+                    let b2 = unsafe { std::slice::from_raw_parts(ba.add((ebs.batch_vec0() + (2*ebs.batch_cap()*2304) as u32) as usize), 4) };
+                    let b1 = unsafe { std::slice::from_raw_parts(ba.add((ebs.batch_vec0() + (ebs.batch_cap()*2304) as u32) as usize), 4) };
+                    eprintln!("[k2-vec] batch b.vec(1)row0={:.4} {:.4} {:.4} {:.4} ; b.vec(2)row0={:.4} {:.4} {:.4} {:.4}", b1[0],b1[1],b1[2],b1[3], b2[0],b2[1],b2[2],b2[3]);
                 }
             }
             let _ = out.flush();

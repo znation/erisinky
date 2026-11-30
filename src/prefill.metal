@@ -1092,6 +1092,7 @@ kernel void k_mix_b(device const uchar * PB [[buffer(1)]], device float * A [[bu
                 A[J.dbg_off + 8] = o.x; A[J.dbg_off + 9] = o.y;
                 A[J.dbg_off + 10] = S[1][0].x; A[J.dbg_off + 11] = S[1][0].y; A[J.dbg_off + 12] = S[1][0].z;
                 A[J.dbg_off + 13] = al[0][1];
+                A[J.dbg_off + 14] = float(J.s_off[0]); A[J.dbg_off + 15] = float(J.s_off[1]);
                 A[J.dbg_off + 16] = float(lane + 1000);
             }
             #pragma unroll
