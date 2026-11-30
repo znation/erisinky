@@ -175,12 +175,17 @@ pub struct Draft<'a> {
     pub max_ctx: usize,
     pub eps: f32,
     pub softcap: f32,
-    kv_layer: [usize; 3],       // byte offsets of each layer's K cache (V at +half)
+    kv_layer: [usize; 3],       // byte offsets of each layer's K cache (V at +half), within a lane
     kv_blk_k: usize, kv_blk_v: usize,
+    lane_stride: usize,                       // bytes of K/V per lane
+    lane: std::cell::Cell<usize>,             // which lane's draft KV inject/propose address
 }
 
 impl<'a> Draft<'a> {
-    pub fn load(eng: &'a Engine, path: &str, max_ctx: usize) -> Draft<'a> {
+    pub fn load(eng: &'a Engine, path: &str, max_ctx: usize) -> Draft<'a> { Self::load_lanes(eng, path, max_ctx, 1) }
+    /// `load` with `lanes` independent draft K/V caches (the fleet's concurrent sessions). Each lane's cache is the
+    /// same layout; select with `set_lane` before `inject`/`propose`.
+    pub fn load_lanes(eng: &'a Engine, path: &str, max_ctx: usize, lanes: usize) -> Draft<'a> {
         let g = Gguf::open(path).expect("open draft gguf");
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
         assert_eq!(arch, "dflash", "unsupported draft architecture {arch}");
@@ -238,16 +243,21 @@ impl<'a> Draft<'a> {
         let ar = DArena::new();
         let act = eng.gpu.buffer(ar.total as usize * 4);
         let kv_layer = [0usize, 2 * max_ctx * DHK * DHD * 2, 4 * max_ctx * DHK * DHD * 2];
-        let kv_blk_k = 6 * max_ctx * DHK * DHD * 2;
+        let lane_stride = 6 * max_ctx * DHK * DHD * 2;
+        let kv_blk_k = lanes.max(1) * lane_stride;              // shared block scratch after all lanes
         let kv_blk_v = kv_blk_k + DBLK * DHK * DHD * 2;
         let kv = eng.gpu.buffer(kv_blk_v + DBLK * DHK * DHD * 2);
         let idx = eng.gpu.buffer(16 * 4);
         eprintln!("[draft] loaded {} ({:.0} MiB) in {:.2?}", path.rsplit('/').next().unwrap_or(path),
             pb.data.len() as f64 / 1048576.0, Instant::now().elapsed());
         Draft { eng, g, w, pb: pbuf, kv, act, idx, layers, token_embd_norm, output_norm, mask_embd,
+                lane_stride, lane: std::cell::Cell::new(0),
                 markov_ctx_mix, markov_ctx_norm, markov_w1, markov_w2, markov_w2_b, joint_proj, joint_proj_b,
                 ar, max_ctx, eps, softcap, kv_layer, kv_blk_k, kv_blk_v }
     }
+
+    /// Address lane `l`'s draft K/V cache in the next `inject`/`propose`.
+    pub fn set_lane(&self, l: usize) { self.lane.set(l); }
 
     fn bind(&self, e: &Enc, eng_w: bool) {
         e.buf(if eng_w { &self.eng.w } else { &self.w }, 0, 0);
@@ -337,7 +347,8 @@ impl<'a> Draft<'a> {
                 self.go(&e, "k_dspark_mix", &DsparkMixArgs { taps_off: self.ar.taps_in, out_off: self.ar.ix, mix_off: L.ctx_mix, norm_off: L.ctx_norm, T: n as u32, pad: 0, eps: self.eps }, (n, 1, 1), 128);
                 self.dgemm(&e, &[Engine::gseg(&L.wkc, self.ar.ix, self.ar.kp)], n);
                 self.dgemm(&e, &[Engine::gseg(&L.wvc, self.ar.ix, self.ar.vp)], n);
-                self.go(&e, "k_dspark_kvstore", &DsparkKVStoreArgs { k_off: self.ar.kp, v_off: self.ar.vp, kvk_off: self.kv_layer[l] as u32, kvv_off: (self.kv_layer[l] + 2 * self.max_ctx * DHK * DHD) as u32, kc_norm_off: L.kc_norm, T: n as u32, P0: p0 as u32, pad: 0, eps: self.eps }, (n, DHK, 1), 128);
+                let kvl = self.kv_layer[l] + self.lane.get() * self.lane_stride;
+                self.go(&e, "k_dspark_kvstore", &DsparkKVStoreArgs { k_off: self.ar.kp, v_off: self.ar.vp, kvk_off: kvl as u32, kvv_off: (kvl + 2 * self.max_ctx * DHK * DHD) as u32, kc_norm_off: L.kc_norm, T: n as u32, P0: p0 as u32, pad: 0, eps: self.eps }, (n, DHK, 1), 128);
             }
             e.end();
         }
@@ -366,8 +377,9 @@ impl<'a> Draft<'a> {
         let n_ctx = if L.swa { committed.min(DSWA) } else { committed };
         let start = committed - n_ctx;
         let kst = DHK * DHD * 2;                    // bytes per key row
-        let kctx = self.kv_layer[l] + start * kst;
-        let vctx = self.kv_layer[l] + 2 * self.max_ctx * DHK * DHD + start * kst;
+        let kvl = self.kv_layer[l] + self.lane.get() * self.lane_stride;
+        let kctx = kvl + start * kst;
+        let vctx = kvl + 2 * self.max_ctx * DHK * DHD + start * kst;
         self.go(e, "k_dspark_attn", &DsparkAttnArgs { q_off: ar.q, out_off: ar.attn, kctx_off: kctx as u32, vctx_off: vctx as u32, kblk_off: self.kv_blk_k as u32, vblk_off: self.kv_blk_v as u32, n_ctx: n_ctx as u32, n_blk: DBLK as u32, kstride: (DHK * DHD) as u32, pad: 0 }, (DBLK, DH, 1), 32);
         // output projection + residual
         self.dgemm(e, &[Engine::gseg(&L.wo, ar.attn, ar.woh)], DBLK);
