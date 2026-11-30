@@ -1104,7 +1104,7 @@ impl Engine {
         *t.plan.borrow_mut() = plan;
         t.loaded.set(usize::MAX);
         let mut cx = Cx { e: Enc::new(&cb), cb: Some(cb) };
-        self.encode_step_cx(&mut cx, pos, logits, argmax);
+        self.encode_step_seq_cx(&mut cx, 0, pos, logits, argmax);
         let Cx { e, cb } = cx;
         e.end();
         let cb = cb.unwrap();
@@ -1364,6 +1364,74 @@ impl Engine {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
+    }
+    /// Copy one sequence's current conv state out of the GPU buffer. The GPU must be idle.
+    pub fn snapshot_cs_seq(&self, seq: usize) -> Vec<u8> {
+        assert!(seq < self.nseq);
+        let per = self.cs.length() / self.nseq;
+        unsafe { std::slice::from_raw_parts((self.cs.contents().as_ptr() as *const u8).add(seq * per), per).to_vec() }
+    }
+    /// Put a `snapshot_cs_seq` copy back. The GPU must be idle.
+    pub fn restore_cs_bytes_seq(&self, seq: usize, bytes: &[u8]) {
+        assert!(seq < self.nseq && bytes.len() == self.cs.length() / self.nseq, "conv-state snapshot size");
+        let per = self.cs.length() / self.nseq;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.cs.contents().as_ptr() as *mut u8).add(seq * per), per); }
+    }
+    /// Snapshot the sliding-window ring of one sequence (all SWA slots). Only defined once the ring
+    /// is at its full 1024-key width; shorter prefixes are not cached.
+    pub fn snapshot_swa_seq(&self, seq: usize) -> Option<Vec<u8>> {
+        if self.swa_cap.get() != EXT { return None; }
+        let b = self.kv_swa.borrow();
+        let per = b.length() / self.nseq;
+        Some(unsafe { std::slice::from_raw_parts((b.contents().as_ptr() as *const u8).add(seq * per), per).to_vec() })
+    }
+    /// Put snapshot_swa_seq back into sequence `seq`. The GPU must be idle.
+    pub fn restore_swa_bytes_seq(&self, seq: usize, bytes: &[u8]) {
+        assert_eq!(self.swa_cap.get(), EXT, "sliding-window ring width changed");
+        let b = self.kv_swa.borrow();
+        let per = b.length() / self.nseq;
+        assert_eq!(bytes.len(), per, "sliding-window ring snapshot size");
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (b.contents().as_ptr() as *mut u8).add(seq * per), per); }
+    }
+    /// Clear the K/V positions after `pos` in sequence `seq`. A cached prefill resumes at `pos`;
+    /// this removes stale suffix rows so a reused lane is numerically identical to a fresh one.
+    /// Positions at or beyond a slot's sliding-window capacity are left alone (they are ring data).
+    pub fn zero_kv_after(&self, seq: usize, pos: usize) {
+        assert!(seq < self.nseq);
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let n_full = N_SLOT - n_swa;
+        let eb = self.kvb;
+        let hd = HD * eb;
+        for slot in 0..N_SLOT {
+            let (swa, i) = self.slot_kind[slot];
+            let (buf, nslots, cap) = if swa { (&self.kv_swa, n_swa, self.swa_cap.get()) }
+                                     else { (&self.kv_full, n_full, self.full_cap.get()) };
+            if pos >= cap { continue; }
+            let b = buf.borrow();
+            let base = b.contents().as_ptr() as *mut u8;
+            let s = seq * nslots + i;
+            for kv in 0..2 {
+                let row0 = (s * 2 + kv) * NKV * cap * HD;
+                for g in 0..NKV {
+                    let off = (row0 + g * cap * HD + pos * HD) * eb;
+                    unsafe { std::ptr::write_bytes(base.add(off), 0, (cap - pos) * hd); }
+                }
+            }
+        }
+    }
+    /// Copy the whole K/V layout of one sequence onto another. Used by the prefix cache: only
+    /// positions below the restored prefix are read, and the suffix prefill overwrites the rest.
+    /// The GPU must be idle.
+    pub fn copy_kv_seq(&self, dst: usize, src: usize) {
+        assert!(dst < self.nseq && src < self.nseq && dst != src);
+        for b in [&self.kv_swa, &self.kv_full] {
+            let buf = b.borrow();
+            let per = buf.length() / self.nseq;
+            unsafe {
+                std::ptr::copy_nonoverlapping((buf.contents().as_ptr() as *const u8).add(src * per),
+                                              (buf.contents().as_ptr() as *mut u8).add(dst * per), per);
+            }
+        }
     }
     /// Restore a `snapshot_cs_seq` copy. The GPU must be idle.
     pub fn restore_cs_seq(&self, seq: usize) {
@@ -2445,13 +2513,20 @@ impl Engine {
     /// Encode one full decode step for token at `pos` (input token read from toks[pos]).
     /// If `logits` is set, also computes lm_head and writes argmax to toks[pos+1].
     pub fn encode_step(&self, cb: &CmdBuf, pos: usize, logits: bool, argmax: bool) {
+        self.encode_step_seq(cb, 0, pos, logits, argmax)
+    }
+    /// Encode one decode step for sequence `seq` at position `pos`. The single-row path, but
+    /// K/V, conv state, token history and logits are those of `seq` (used when exactly one lane
+    /// of the four-lane server is active).
+    pub fn encode_step_seq(&self, cb: &CmdBuf, seq: usize, pos: usize, logits: bool, argmax: bool) {
         assert!(!self.tier_on(), "with the disk tier a step spans several command buffers: use step()");
+        assert!(seq < self.nseq, "sequence {seq} of {}", self.nseq);
         assert!(pos < self.kv_capacity(), "K/V capacity: call reserve() first");
         let mut cx = Cx { e: Enc::new(cb), cb: None };
-        self.encode_step_cx(&mut cx, pos, logits, argmax);
+        self.encode_step_seq_cx(&mut cx, seq, pos, logits, argmax);
         cx.e.end();
     }
-    fn encode_step_cx(&self, cx: &mut Cx, pos: usize, logits: bool, argmax: bool) {
+    fn encode_step_seq_cx(&self, cx: &mut Cx, seq: usize, pos: usize, logits: bool, argmax: bool) {
         let e = &cx.e;
         self.bind(e);
         if std::env::var("INK_ZERO_ACT").is_ok() {
@@ -2468,7 +2543,7 @@ impl Engine {
         }
         // embedding -> vec 0 (x0)
         let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
-                             norm_off: self.tok_norm, out0: Arena::vec(0), out1: Arena::vec(0), tok_index: pos as u32, eps: self.eps };
+                             norm_off: self.tok_norm, out0: Arena::vec(0), out1: Arena::vec(0), tok_index: self.tok_index(seq, pos) as u32, eps: self.eps };
         self.go(e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
 
         if std::env::var("INK_DBG_L").is_ok() { eprintln!("dbg embed vec0 {:?}", self.arena(Arena::vec(0), 8)); }
@@ -2477,7 +2552,7 @@ impl Engine {
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
         for ip in 0..LOOP_START {
-            cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+            cur = self.layer(cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
             if std::env::var("INK_DBG_L").is_ok() && (ip == 0 || ip == 5) {
                 let v = self.arena(Arena::vec(cur), 8);
                 eprintln!("dbg layer {ip} out {:?}", v);
@@ -2496,29 +2571,30 @@ impl Engine {
                     if ip % BLOCK == 0 { blocks.push(cur); }
                     continue;
                 }
-                cur = self.layer(cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+                cur = self.layer(cx, seq, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
         }
-        for ip in LOOP_END..N_PHYS { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in LOOP_END..N_PHYS { cur = self.layer(cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
         let e = &cx.e;
         if logits {
             let mut st = blocks.clone(); st.push(cur);
             let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
             self.mix(e, C_OMIX, &[j]);
-            self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+            self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, self.logits_off(seq))]);
         }
         if logits && argmax {
             let nparts = 128u32;
-            let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: pos as u32 + 1, pad: [0; 3] };
+            let am = ArgmaxArgs { logits_off: self.logits_off(seq), n: self.n_vocab as u32,
+                                  part_off: ar.row(seq).amax, nparts, out_index: self.tok_index(seq, pos + 1) as u32, pad: [0; 3] };
             self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
             self.go(e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layer(&self, cx: &mut Cx, pos: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+    fn layer(&self, cx: &mut Cx, seq: usize, pos: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
              msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]) -> usize {
         if self.done.get() >= self.stop.get() { return cur; }
         self.done.set(self.done.get() + 1);
@@ -2526,7 +2602,7 @@ impl Engine {
         let l = &self.layers[ip];
         let ar = self.ar;
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
-        let cs_slot = (slot * NCH * 3) as u32;
+        let cs_slot = ((seq * N_SLOT + slot) * NCH * 3) as u32;
 
         // ---- attention inputs: depth mix (+ loop control) -> normalized q/k/v inputs
         let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
@@ -2564,7 +2640,7 @@ impl Engine {
         if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) { segs.push(Self::seg(kp, xin[1], ar.kdyn)); segs.push(Self::seg(vp, xin[2], ar.vdyn)); }
         self.mv(e, C_QKV, &segs);
         // ---- attention (split-K) with the split combine + output gate fused into the last split per kv group
-        let (kb, vb, kcap) = self.kv_slot(slot);
+        let (kb, vb, kcap) = self.kv_slot_seq(slot, seq);
         let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
         let base = AttnArgs {
             pos: pos as u32, cap: kcap, k_base: kb, v_base: vb, cs_off: cs_slot,

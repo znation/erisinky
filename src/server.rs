@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub struct ServeOpts {
@@ -174,6 +175,20 @@ pub fn render(req: &Value, default_effort: Option<&str>) -> Result<String, Strin
     Ok(s)
 }
 
+/// The part of the rendered prompt before the first non-system message: tool declarations,
+/// leading system/developer messages, and the effort line. Conversations with the same tools and
+/// system prompt share this prefix even when their users differ, so the server caches a conv-state
+/// checkpoint exactly here.
+pub fn render_prefix(req: &Value, default_effort: Option<&str>) -> Result<String, String> {
+    let msgs = req.get("messages").and_then(|m| m.as_array()).ok_or("messages must be an array")?;
+    let lead: Vec<Value> = msgs.iter().take_while(|m| {
+        matches!(m.get("role").and_then(|r| r.as_str()), Some("system") | Some("developer"))
+    }).cloned().collect();
+    let mut r = req.clone();
+    r["messages"] = Value::Array(lead);
+    render(&r, default_effort)
+}
+
 // ------------------------------------------------------------------------------------------------ output parsing
 
 pub enum Event {
@@ -259,7 +274,9 @@ impl Parser {
 
 // ------------------------------------------------------------------------------------------------ engine thread
 
-struct Job { prompt: String, max_tokens: Option<usize>, temp: f32, top_p: f32, top_k: usize, seed: u64, use_cache: bool, ev: Sender<Event> }
+struct Job { prompt: String, prefix: String, max_tokens: Option<usize>, temp: f32, top_p: f32, top_k: usize, seed: u64, use_cache: bool, ev: Sender<Event> }
+
+struct Ckpt { len: usize, cs: Vec<u8>, swa: Arc<Vec<u8>> }
 
 struct Lane {
     tokens: Vec<u32>,
@@ -267,8 +284,8 @@ struct Lane {
     pos: usize,
     act: Option<Active>,
     used: u64,
-    /// K/V before `cache_len` and the GPU conv-state snapshot are valid
-    cache_len: usize,
+    /// cached prefix states: conv state + sliding-window ring for prefixes of `tokens`
+    checkpoints: Vec<Ckpt>,
 }
 
 struct Active {
@@ -289,8 +306,33 @@ struct Active {
 }
 
 const PF_CHUNK: usize = 512;
+const MAX_CKPTS: usize = 2;
 
 fn common_prefix(a: &[u32], b: &[u32]) -> usize { a.iter().zip(b).take_while(|(x, y)| x == y).count() }
+
+fn ckpt_hash(b: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &x in b { h ^= x as u64; h = h.wrapping_mul(0x100000001b3); }
+    h
+}
+
+impl Lane {
+    /// Keep the state for a prefix the next request may resume from: the recurrent conv state
+    /// plus the 1024-key sliding-window ring. Full-attention K/V for the prefix stays in the lane's
+    /// cache; the suffix prefill overwrites positions after it. The ring is shared by Arc across
+    /// lanes that copy the same checkpoint.
+    fn remember_cs(&mut self, len: usize, cs: Vec<u8>, swa: Option<Vec<u8>>) {
+        let Some(swa) = swa else { return };
+        if len == 0 { return; }
+        if let Some(c) = self.checkpoints.iter_mut().find(|c| c.len == len) { c.cs = cs; c.swa = Arc::new(swa); return; }
+        if std::env::var("INK_CACHE_DEBUG").is_ok() {
+            eprintln!("[cache] checkpoint len={len} cs={} MiB swa={} MiB", cs.len() >> 20, swa.len() >> 20);
+        }
+        self.checkpoints.push(Ckpt { len, cs, swa: Arc::new(swa) });
+        self.checkpoints.sort_by_key(|c| c.len);
+        while self.checkpoints.len() > MAX_CKPTS { self.checkpoints.remove(MAX_CKPTS / 2); }
+    }
+}
 
 /// Account for one sampled token. EOS ends the turn without being emitted.
 fn emit(tk: &Tokenizer, a: &mut Active, tok: u32) {
@@ -308,25 +350,32 @@ fn lane_done(l: &Lane, ctx: usize) -> bool {
     }
 }
 
-/// Feed a prompt into a lane. `base` tokens are already in its K/V cache.
-fn prefill(eng: &Engine, lane: &mut Lane, li: usize, toks: &[u32], base: usize) -> Result<u32, String> {
+/// Feed a prompt into a lane. `base` tokens are already in its K/V cache and the caller has
+/// restored the conv state for exactly that prefix. Snapshots are taken after the prefill chunks.
+fn prefill(eng: &Engine, lane: &mut Lane, li: usize, toks: &[u32], base: usize, snap_at: usize) -> Result<u32, String> {
     eng.ensure_batch(PF_CHUNK.min(eng.chunk));
-    if base > 0 { eng.restore_cs_seq(li); } else { eng.reset_seq(li); }
     lane.tokens = toks.to_vec();
     lane.pos = base;
     eng.set_tokens_seq(li, 0, toks);
     let mut p = base;
     while p < toks.len() {
-        let t = (toks.len() - p).min(PF_CHUNK).min(eng.chunk);
+        let mut t = (toks.len() - p).min(PF_CHUNK).min(eng.chunk);
+        // stop exactly at the system-prefix boundary to snapshot the shared part once
+        if snap_at > p && snap_at < p + t { t = snap_at - p; }
         let last = p + t == toks.len();
         let cb = eng.gpu.cmd();
-        eng.encode_prefill_seq(&cb, li, p, t, last, true, last);
+        eng.encode_prefill_seq(&cb, li, p, t, last, true, false);
         cb.commit();
         cb.waitUntilCompleted();
         if !matches!(cb.status(), objc2_metal::MTLCommandBufferStatus::Completed) {
             return Err(format!("prefill failed at {p}+{t}: {:?} {:?}", cb.status(), cb.error().map(|e| e.localizedDescription().to_string())));
         }
         p += t;
+        if last || (snap_at > 0 && p == snap_at) {
+            let cs = eng.snapshot_cs_seq(li);
+            let swa = eng.snapshot_swa_seq(li);
+            lane.remember_cs(p, cs, swa);
+        }
     }
     Ok(eng.token_at_seq(li, toks.len()))
 }
@@ -349,7 +398,7 @@ fn finish(lane: &mut Lane, li: usize, ctx: usize) {
               a.prompt_tokens, a.base, a.prefill_s * 1e3, a.gen.len(),
               a.gen.len() as f64 / dec_s.max(1e-9), a.batch_sum as f64 / a.steps.max(1) as f64,
               finish, a.t0.elapsed().as_secs_f64());
-    if lane.pos >= ctx.saturating_sub(2) { lane.tokens = vec![]; lane.pos = 0; lane.cache_len = 0; }
+    if lane.pos >= ctx.saturating_sub(2) { lane.tokens = vec![]; lane.pos = 0; lane.checkpoints.clear(); }
 }
 
 fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize, String>>) {
@@ -361,7 +410,7 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
     eng.ensure_batch(PF_CHUNK.min(eng.chunk));
     let mut lanes: Vec<Lane> = (0..4).map(|i| {
         eng.set_tokens_seq(i, 0, &[dummy]);
-        Lane { tokens: vec![dummy], pos: 0, act: None, used: 0, cache_len: 0 }
+        Lane { tokens: vec![dummy], pos: 0, act: None, used: 0, checkpoints: Vec::new() }
     }).collect();
     let _ = ready.send(Ok(eng.max_ctx));
     let mut queue: VecDeque<Job> = Default::default();
@@ -380,34 +429,70 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
             tick += 1;
             let t0 = Instant::now();
             let toks = tk.encode(&job.prompt, true);
+            let prefix_toks = tk.encode(&job.prefix, true);
+            let sys_n = common_prefix(&toks, &prefix_toks);
             let n = toks.len();
             if n == 0 { let _ = job.ev.send(Event::Error("empty prompt".into())); continue; }
             if n + 2 >= o.ctx {
                 let _ = job.ev.send(Event::Error(format!("the prompt is {n} tokens; this server's context is {} tokens", o.ctx)));
                 continue;
             }
-            // lane affinity: the free lane whose cached prompt is a prefix of this prompt.
-            let mut best: Option<(usize, usize)> = None;
+            // Longest reusable prefix across every lane. A checkpoint holds the conv state for
+            // that prefix; K/V for it is still in the source lane (or copied below).
+            let mut best_len = 0usize;
+            let mut best_src: Option<usize> = None;
             if job.use_cache {
                 for (i, l) in lanes.iter().enumerate() {
-                    if l.act.is_some() || l.cache_len == 0 || n <= l.cache_len || l.tokens.len() < l.cache_len { continue; }
-                    if common_prefix(&l.tokens[..l.cache_len], &toks) == l.cache_len
-                        && best.map_or(true, |(bl, _)| l.cache_len > bl) {
-                        best = Some((l.cache_len, i));
+                    for c in &l.checkpoints {
+                        let len = c.len;
+                        if len == 0 || len >= n || l.tokens.len() < len { continue; }
+                        if common_prefix(&l.tokens[..len], &toks) == len && len > best_len {
+                            best_len = len;
+                            best_src = Some(i);
+                        }
                     }
                 }
             }
-            let li = best.map(|(_, i)| i)
-                .unwrap_or_else(|| (0..4).filter(|&i| lanes[i].act.is_none()).min_by_key(|&i| lanes[i].used).unwrap());
-            let base = best.map(|(n, _)| n).unwrap_or(0);
+            let free = |i: usize| lanes[i].act.is_none();
+            let li = match best_src {
+                Some(s) if free(s) => s,
+                _ => (0..4).filter(|&i| free(i)).min_by_key(|&i| lanes[i].used).unwrap(),
+            };
+            let base = best_len;
+            let ckpt = best_src.and_then(|s| lanes[s].checkpoints.iter().find(|c| c.len == base).map(|c| (c.cs.clone(), Arc::clone(&c.swa))));
+            if base > 0 {
+                if let (Some(src), Some((cs, swa))) = (best_src, ckpt.as_ref()) {
+                    if src != li { eng.copy_kv_seq(li, src); }
+                    eng.restore_cs_bytes_seq(li, cs);
+                    eng.zero_kv_after(li, base);
+                    eng.restore_swa_bytes_seq(li, swa);
+                }
+            } else {
+                eng.reset_seq(li);
+            }
+            if std::env::var("INK_CACHE_DEBUG").is_ok() {
+                let hs = ckpt.as_ref().map(|(b, _)| format!("{:016x}", ckpt_hash(b))).unwrap_or_else(|| "-".into());
+                eprintln!("[cache] job n={n} sys={sys_n} base={base} src={best_src:?} dst={li} ckpt={hs} lane_ckpts={:?}",
+                          lanes.iter().map(|l| l.checkpoints.iter().map(|c| (c.len, format!("{:x}", ckpt_hash(&c.cs) & 0xffff))).collect::<Vec<_>>()).collect::<Vec<_>>());
+            }
             let lane = &mut lanes[li];
             lane.used = tick;
-            if base == 0 { lane.cache_len = 0; }
+            if let (Some(src), Some((cs, swa))) = (best_src, ckpt) {
+                if src != li {
+                    // The destination's old K/V was just replaced wholesale; only the copied source prefix is valid.
+                    lane.checkpoints.clear();
+                    lane.remember_cs(base, cs, Some((*swa).clone()));
+                } else {
+                    lane.checkpoints.retain(|c| c.len <= base);
+                }
+            } else {
+                lane.checkpoints.clear();
+            }
             let tp = Instant::now();
-            let first = match prefill(&eng, lane, li, &toks, base) {
+            let first = match prefill(&eng, lane, li, &toks, base, sys_n) {
                 Ok(t) => t,
                 Err(e) => {
-                    lane.tokens = vec![dummy]; lane.pos = 0; lane.cache_len = 0;
+                    lane.tokens = vec![dummy]; lane.pos = 0; lane.checkpoints.clear();
                     let _ = job.ev.send(Event::Error(e));
                     continue;
                 }
@@ -418,7 +503,6 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
             eng.set_tokens_seq(li, n, &[tok]);
             lane.tokens.push(tok);
             lane.pos = n;
-            lane.cache_len = n;
             let mut a = Active { job, sampler, parser: Parser::new(), gen: Vec::new(), max, prompt_tokens: n, base,
                                  ended: false, gone: false, t0, t_dec: Some(Instant::now()), prefill_s: tp.elapsed().as_secs_f64(),
                                  batch_sum: 0, steps: 0 };
@@ -432,11 +516,13 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
         if any_active {
             let mut pos = [0usize; 4];
             let mut active = 0usize;
+            let mut active_lane = 0usize;
             let mut maxpos = 0usize;
             for (i, l) in lanes.iter().enumerate() {
                 if let Some(a) = &l.act {
                     if a.ended || a.gone || a.gen.len() >= a.max || l.pos + 1 >= o.ctx { continue; }
                     active += 1;
+                    active_lane = i;
                     pos[i] = l.pos;
                 } else {
                     pos[i] = if l.pos > 0 { l.pos - 1 } else { 0 };
@@ -452,7 +538,13 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
                 let cb = eng.gpu.cmd();
                 eng.release_batch();
                 eng.gen_reserve(maxpos + 1);
-                eng.encode_step4(&cb, pos, true, true);
+                if active == 1 {
+                    // One lane: run the single-row decode against its own K/V, conv state and logits.
+                    // The four-row step still computes the three parked rows and costs ~1.7x here.
+                    eng.encode_step_seq(&cb, active_lane, pos[active_lane], true, true);
+                } else {
+                    eng.encode_step4(&cb, pos, true, true);
+                }
                 cb.commit();
                 cb.waitUntilCompleted();
                 if !matches!(cb.status(), objc2_metal::MTLCommandBufferStatus::Completed) {
@@ -538,6 +630,7 @@ fn handle(mut stream: TcpStream, jobs: Sender<Job>, aliases: &[String], ctx: usi
                 Ok(p) => p,
                 Err(e) => return respond(&mut stream, 400, &error_body(&e, "invalid_request_error")),
             };
+            let prefix = render_prefix(&body, default_effort).unwrap_or_default();
             let f = |k: &str| body.get(k).and_then(|v| v.as_f64());
             let max_tokens = body.get("max_completion_tokens").or_else(|| body.get("max_tokens")).and_then(|v| v.as_u64()).map(|v| v as usize);
             // the model card's sampling: temperature 1.0 without truncation (top_k is a cap on this CPU sampler)
@@ -550,7 +643,7 @@ fn handle(mut stream: TcpStream, jobs: Sender<Job>, aliases: &[String], ctx: usi
             let model = aliases.first().cloned().unwrap_or_default();
             let (tx, rx) = channel();
             let use_cache = body.get("cache_prompt").and_then(|v| v.as_bool()).unwrap_or(true);
-            if jobs.send(Job { prompt, max_tokens, temp, top_p, top_k, seed, use_cache, ev: tx }).is_err() {
+            if jobs.send(Job { prompt, prefix, max_tokens, temp, top_p, top_k, seed, use_cache, ev: tx }).is_err() {
                 return respond(&mut stream, 503, &error_body("engine stopped", "server_error"));
             }
             let id = format!("chatcmpl-{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
