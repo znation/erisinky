@@ -562,6 +562,12 @@ fn vdiag(o: &Opts) {
                 eprintln!("[scratch] hist pos={} idx={}: {:?}", lenb - 2, hidx(lenb - 2), h16(hidx(lenb - 2)));
                 eprintln!("[scratch] hist pos={} idx={}: {:?}", lenb - 3, hidx(lenb - 3), h16(hidx(lenb - 3)));
                 eprintln!("[scratch] batch row0 idx={}:  {:?}", hidx(lenb - 1), h16(hidx(lenb - 1)));
+                // the RING itself: kv_swa at pos*128 halves for positions 0..2, 25
+                let rp = ebs.kv_swa_ptr() as *const u16;
+                for pos in [0usize, 1, 2, 25] {
+                    let r = unsafe { std::slice::from_raw_parts(rp.add(pos * 128), 8) };
+                    eprintln!("[ring] swa pos={pos}: {r:?}");
+                }
             }
             let boff = ebs.batch_vec0() as usize + lo2 * ebs.batch_cap() * 2304usize;
             let w = unsafe { std::slice::from_raw_parts(ebs.arena_ptr().add(boff), 2304) };
