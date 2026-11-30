@@ -2,6 +2,7 @@
 
 use crate::gguf::*;
 use crate::metal::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
@@ -2071,6 +2072,15 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn layer(&self, cx: &mut Cx, pos: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
              msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]) -> usize {
+        if std::env::var("INK_DUMPHID").is_ok() {
+            static CT: AtomicUsize = AtomicUsize::new(0);
+            let n = CT.fetch_add(1, Ordering::Relaxed);
+            let off = Arena::vec(cur) as usize;
+            unsafe {
+                let v = std::slice::from_raw_parts(self.arena_ptr().add(off), 8);
+                eprintln!("[dhid] d visit={n} ip={ip} pos={pos} off={off}: {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}", v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7]);
+            }
+        }
         if self.done.get() >= self.stop.get() { return cur; }
         self.done.set(self.done.get() + 1);
         let e = &cx.e;
@@ -2475,6 +2485,17 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn layer_b(&self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
                msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], ts: usize) -> usize {
+        if std::env::var("INK_DUMPHID").is_ok() {
+            static CT: AtomicUsize = AtomicUsize::new(0);
+            let n = CT.fetch_add(1, Ordering::Relaxed);
+            let b = self.ba.get();
+            let off = (b.vec(cur)) as usize;
+            let row = if t > 1 { 0 } else { 0 };
+            unsafe {
+                let v = std::slice::from_raw_parts(self.arena_ptr().add(off + row * E), 8);
+                eprintln!("[dhid] b visit={n} ip={ip} p0={p0} off={off}: {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}", v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7]);
+            }
+        }
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
