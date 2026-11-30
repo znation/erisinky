@@ -2806,6 +2806,16 @@ impl Engine {
         self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
         let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
+        if std::env::var("INK_DBG2").is_ok() && ip == 0 {
+            if let Some(vlog) = self.vlog.borrow().clone() {
+                e.buf(&vlog, 0, 3);
+                let a = DevCopyArgs { src: b.vec(0), dst: 0, n: E as u32, pad: 0 };
+                self.go(e, C_FFNPOST, "k_devcopy", &a, (E.div_ceil(1024), 1, 1), 1024);
+                let a2 = DevCopyArgs { src: b.vec(out), dst: E as u32, n: E as u32, pad: 0 };
+                self.go(e, C_FFNPOST, "k_devcopy", &a2, (E.div_ceil(1024), 1, 1), 1024);
+                e.barrier();
+            }
+        }
         self.last_out.set(out); self.last_mid.set(mid);
         if self.mix_dbg.get() >= 0 { eprintln!("[allocb] ip={ip} ts={ts} cur_in={cur} mid={mid} out={out}"); }
         out

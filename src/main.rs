@@ -728,6 +728,19 @@ fn vdiag(o: &Opts) {
                     let b2 = unsafe { std::slice::from_raw_parts(ba.add((ebs.batch_vec0() + (2*ebs.batch_cap()*2304) as u32) as usize), 4) };
                     let b1 = unsafe { std::slice::from_raw_parts(ba.add((ebs.batch_vec0() + (ebs.batch_cap()*2304) as u32) as usize), 4) };
                     eprintln!("[k2-vec] k={k} batch b.vec(1)row0={:.4} {:.4} {:.4} {:.4} ; b.vec(2)row0={:.4} {:.4} {:.4} {:.4}", b1[0],b1[1],b1[2],b1[3], b2[0],b2[1],b2[2],b2[3]);
+                    eprintln!("[k2-addr] b.inp0={} b.vec(2)={} b.xh0={} b.q={} b.wofout={}", ebs.batch_inp0(), ebs.batch_vec0()+(2*ebs.batch_cap()*2304) as u32, ebs.batch_xh0(), ebs.batch_q(), ebs.batch_wo_y());
+                    if k == 2 {
+                        for vid in [0usize,2,3,4,5,6] {
+                            let v = unsafe { std::slice::from_raw_parts(ba.add((ebs.batch_vec0() + (vid*ebs.batch_cap()*2304) as u32) as usize), 4) };
+                            eprintln!("[k2-all] vec[{vid}] row0={:.4} {:.4} {:.4} {:.4} @{}", v[0],v[1],v[2],v[3], ebs.batch_vec0()+(vid*ebs.batch_cap()*2304) as u32);
+                        }
+                        if let Some(vlog) = ebs.vlog.borrow().clone() {
+                            let v = unsafe { std::slice::from_raw_parts(vlog.contents().as_ptr() as *const f32, 4) };
+                            eprintln!("[k2-dbg2] vec0={:.4} {:.4} {:.4} {:.4}", v[0],v[1],v[2],v[3]);
+                            let v2 = unsafe { std::slice::from_raw_parts((vlog.contents().as_ptr() as *const f32).add(engine::E), 4) };
+                            eprintln!("[k2-dbg2] ffnout={:.4} {:.4} {:.4} {:.4}", v2[0],v2[1],v2[2],v2[3]);
+                        }
+                    }
                 }
             }
             let _ = out.flush();
