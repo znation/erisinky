@@ -698,6 +698,34 @@ fn vdiag(o: &Opts) {
                     eprintln!("[ring] swa pos={pos}: {r:?}");
                 }
             }
+            // k==2: LAYER-1 locus. Compare the decode's prepared query (ar.q f32) vs the batch's
+            // (b.qp fp16, row 0) for the target position, and the layer-1 input conv residual.
+            if k == 2 {
+                for i in 0..4 { eprintln!("[swa] layer {i}: swa={} norm={} (EXT swa rows)", ebs.layers[i].swa, if ebs.layers[i].attn_norm >= 0 {"Y"} else {"n"}); }
+                let da = ed.arena_ptr();
+                let ba = ebs.arena_ptr();
+                let h2f = |h: u16| f32::from_bits(((h as u32) << 16) as u32);
+                {
+                    let dq = unsafe { std::slice::from_raw_parts(da.add(ed.ar.q as usize), 128) };
+                    let bq = unsafe { std::slice::from_raw_parts((ba as *const u16).add(ebs.batch_q() as usize), 128) };
+                    let mut ss = 0.0f32; let mut mx = 0.0f32;
+                    for i in 0..128 { let d = dq[i] - h2f(bq[i]); ss += d * d; if d.abs() > mx { mx = d.abs(); } }
+                    eprintln!("[k2-q] query rmse={:.5} max={:.5} d0={:.4} b0={:.4}", (ss/128.0f32).sqrt(), mx, dq[0], h2f(bq[0]));
+                }
+                // layer-1 MIXED INPUT xin (feeds QKV): decode ar.inp[0] f32 vs batch xh0 fp16 row0
+                {
+                    let da = ed.arena_ptr();
+                    let ba = ebs.arena_ptr();
+                    let h2f = |h: u16| f32::from_bits(((h as u32) << 16) as u32);
+                    let di = unsafe { std::slice::from_raw_parts(da.add(ed.ar.inp[0] as usize), 64) };
+                    let bi = unsafe { std::slice::from_raw_parts((ba as *const u16).add(ebs.batch_xh0() as usize), 64) };
+                    let bf = unsafe { std::slice::from_raw_parts(ba.add(ebs.batch_inp0() as usize), 16) };
+                    let h2f = |h: u16| f32::from_bits(((h as u32) << 16) as u32);
+                    let mut ss = 0.0f32; let mut mx = 0.0f32;
+                    for i in 0..64 { let d = di[i] - h2f(bi[i]); ss += d * d; if d.abs() > mx { mx = d.abs(); } }
+                    eprintln!("[k2-xin] layer1 mixed-in rmse={:.5} max={:.5} d0..3={:.4} {:.4} {:.4} {:.4} b-f32={:.4} {:.4} {:.4} {:.4} b-f16={:.4} {:.4} {:.4} {:.4}", (ss/64.0f32).sqrt(), mx, di[0],di[1],di[2],di[3], bf[0],bf[1],bf[2],bf[3], h2f(bi[0]),h2f(bi[1]),h2f(bi[2]),h2f(bi[3]));
+                }
+            }
             let _ = out.flush();
         }
         std::process::exit(0);
