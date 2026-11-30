@@ -1350,6 +1350,11 @@ impl Engine {
         }
     }
 
+    /// Clear the atomic completion counters. Prefill after a mixed prefill/decode history needs this.
+    pub fn reset_counters(&self) {
+        unsafe { std::ptr::write_bytes(self.ctr.contents().as_ptr() as *mut u8, 0, self.ctr.length()); }
+    }
+
     pub fn set_tokens(&self, start: usize, toks: &[u32]) { self.set_tokens_seq(0, start, toks); }
     pub fn set_tokens_seq(&self, seq: usize, start: usize, toks: &[u32]) {
         let p = self.toks.contents().as_ptr() as *mut i32;

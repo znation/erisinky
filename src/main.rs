@@ -3,6 +3,7 @@ mod pipe;
 mod gguf;
 mod metal;
 mod sampler;
+mod server;
 mod session;
 mod tokenizer;
 mod unicode_tables;
@@ -63,6 +64,7 @@ struct Opts {
     prompt2: String, prompt3: String, prompt4: String,
     out1: String, out2: String, out3: String, out4: String,
     kv_save: Option<String>, kv_load: Option<String>,
+    host: String, port: u16, alias: String,
 }
 
 fn parse() -> (String, Opts) {
@@ -74,7 +76,7 @@ fn parse() -> (String, Opts) {
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false, prompt_set: false,
                        prompt2: String::new(), prompt3: String::new(), prompt4: String::new(),
                        out1: String::new(), out2: String::new(), out3: String::new(), out4: String::new(),
-                       kv_save: None, kv_load: None };
+                       kv_save: None, kv_load: None, host: "127.0.0.1".into(), port: 8090, alias: "Inkling-2-Mini".into() };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -93,6 +95,9 @@ fn parse() -> (String, Opts) {
             "-f" | "--file" => { o.prompt = std::fs::read_to_string(v()).expect("read prompt file"); o.prompt_set = true; }
             "--kv-save" => o.kv_save = Some(v()),
             "--kv-load" => o.kv_load = Some(v()),
+            "--host" => o.host = v(),
+            "--port" => o.port = v().parse().unwrap(),
+            "--alias" => o.alias = v(),
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
             "--raw" => o.raw = true,
@@ -743,6 +748,11 @@ fn main() {
         "debug" => debug(&o),
         "duo" => duo(&o),
         "quad" => quad(&o),
+        "serve" => {
+            let aliases: Vec<String> = o.alias.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+            server::serve(server::ServeOpts { model: o.model.clone(), ctx: o.ctx, host: o.host.clone(), port: o.port,
+                                              aliases, default_effort: Some(o.effort.clone()), top_k: o.top_k });
+        }
         "prof" => prof(&o),
         "routes" => routes(&o),
         "vcost" => vcost(&o),
