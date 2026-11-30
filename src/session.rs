@@ -315,10 +315,13 @@ impl<'a> Session<'a> {
                     eng.set_tokens(self.n_past, &[tok, d]);
                     eng.gen_reserve(self.n_past + 1);
                     let cb = eng.gpu.cmd();
-                    eng.encode_cs_backup(&cb, 0);
                     eng.encode_verify2(&cb, [self.n_past, self.n_past + 1], true);
                     cb.commit(); cb.waitUntilCompleted();
                     let a1 = eng.token_at(self.n_past + 1);
+                    let a2v = eng.token_at(self.n_past + 2);
+                    if std::env::var("INK_SPEC2_TRACE").is_ok() {
+                        eprintln!("[spec2] p={} tok={} d={} a1={} a2={}", self.n_past, tok, d, a1, a2v);
+                    }
                     checks += 1;
                     if a1 == d {
                         // the draft is the model's own next token: emit it and the token the verifier produced after it
@@ -334,8 +337,10 @@ impl<'a> Session<'a> {
                             if a2 == eos || !on_token(a2) || n >= max || self.ctx_left() < 3 { stop = true; }
                         }
                     } else {
-                        // rejected: keep only the committed token's state, drop row 1's K/V (overwritten next check)
-                        eng.restore_cs_backup(0);
+                        // Rejected: put the conv state back to "after the committed token" (history row 0, recorded by the
+                        // verifier's epilogues). K/V at pos+1 is stale but the next check/step overwrites it before reading
+                        // (a sliding-window ring slot is only read once the position it held has left the window).
+                        eng.restore_cs(0);
                         self.n_past += 1;
                         self.hist.push(a1);
                         tok = a1;

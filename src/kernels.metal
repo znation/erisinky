@@ -625,6 +625,7 @@ struct Seg2 {
     uint epi, convw_off;    // epi: post short-conv + residual + state update
     uint cs0, cs1;          // conv state of each row (channel rows are contiguous: cs + row * 3)
     int  res0, res1;        // residual sources (< 0: none)
+    uint hist_off, hist_stride;  // nonzero stride: record each row's post-conv state in H for speculative rollback
 };
 struct Mv2Args { uint nseg, eps, pad0, pad1; Seg2 seg[12]; };
 struct Seg4 {
@@ -686,7 +687,7 @@ kernel void k_mv4(device const uchar * W [[buffer(0)]], device const uchar * W2 
 }
 
 
-inline void mv2_epi(constant Seg2 & S, uint row, float y0, float y1, device float * A, device float * CS, device const uchar * PB) {
+inline void mv2_epi(constant Seg2 & S, uint row, float y0, float y1, device float * A, device float * CS, device const uchar * PB, device float * H) {
     if (S.epi == 0) { A[S.out0 + row] = y0; A[S.out1 + row] = y1; return; }
     device const float * w = (device const float *) (PB + S.convw_off) + row * 4;
     {
@@ -694,6 +695,7 @@ inline void mv2_epi(constant Seg2 & S, uint row, float y0, float y1, device floa
         const float h0 = h[0], h1 = h[1], h2 = h[2];
         const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y0;
         h[0] = h1; h[1] = h2; h[2] = y0;
+        if (S.hist_stride != 0) { device float * hh = H + S.hist_off + row * 3; hh[0] = h[0]; hh[1] = h[1]; hh[2] = h[2]; }
         A[S.out0 + row] = (S.res0 >= 0 ? A[S.res0 + row] : 0.0f) + (y0 + conv) * 0.4472135954999579f;
     }
     {
@@ -701,12 +703,13 @@ inline void mv2_epi(constant Seg2 & S, uint row, float y0, float y1, device floa
         const float h0 = h[0], h1 = h[1], h2 = h[2];
         const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y1;
         h[0] = h1; h[1] = h2; h[2] = y1;
+        if (S.hist_stride != 0) { device float * hh = H + S.hist_off + S.hist_stride + row * 3; hh[0] = h[0]; hh[1] = h[1]; hh[2] = h[2]; }
         A[S.out1 + row] = (S.res1 >= 0 ? A[S.res1 + row] : 0.0f) + (y1 + conv) * 0.4472135954999579f;
     }
 }
 
 kernel void k_mv2(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]],
-                  device float * A [[buffer(2)]], device float * CS [[buffer(4)]], constant Mv2Args & args [[buffer(5)]],
+                  device float * A [[buffer(2)]], device float * CS [[buffer(4)]], device float * H [[buffer(9)]], constant Mv2Args & args [[buffer(5)]],
                   uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     uint si = 0;
     while (si + 1 < args.nseg && tg >= args.seg[si + 1].tg_start) si++;
@@ -728,7 +731,7 @@ kernel void k_mv2(device const uchar * W [[buffer(0)]], device const uchar * W2 
         else { dot_bf16<MV_NR>(wp, S.K, x0, lane, s0); dot_bf16<MV_NR>(wp, S.K, x1, lane, s1); }
         for (int rr = 0; rr < MV_NR; rr++) {
             const float y0 = simd_sum(s0[rr]), y1 = simd_sum(s1[rr]);
-            if (lane == 0 && row0 + rr < S.nrows) mv2_epi(S, row0 + rr, y0, y1, A, CS, PB);
+            if (lane == 0 && row0 + rr < S.nrows) mv2_epi(S, row0 + rr, y0, y1, A, CS, PB, H);
         }
     }
 }
@@ -1360,6 +1363,7 @@ struct Moe2Args {
     uint gu_lo, gu_hi, gu_expert_bytes, gu_row_bytes, gu_type;
     uint dn_lo, dn_hi, dn_expert_bytes, dn_row_bytes, dn_type;
     uint out0, out1; int res0, res1; uint cs0, cs1, convw_off;
+    uint hist_off, hist_stride;  // nonzero stride: record each row's post-conv state in H for speculative rollback
     float beta, lbeta; uint pad0, pad1;
 };
 
@@ -1742,7 +1746,7 @@ inline void down_rows1_q2(device const uchar * eb, uint row0, uint row_bytes, in
 }
 
 kernel void k_moe_down2_q2(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                           device float * CS [[buffer(4)]], constant Moe2Args & a [[buffer(5)]],
+                           device float * CS [[buffer(4)]], device float * H [[buffer(9)]], constant Moe2Args & a [[buffer(5)]],
                            uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
@@ -1786,6 +1790,7 @@ kernel void k_moe_down2_q2(device const uchar * W [[buffer(0)]], device const uc
                 const float h0 = h[0], h1 = h[1], h2 = h[2];
                 const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y0;
                 h[0] = h1; h[1] = h2; h[2] = y0;
+                if (a.hist_stride != 0) { device float * hh = H + a.hist_off + row * 3; hh[0] = h[0]; hh[1] = h[1]; hh[2] = h[2]; }
                 A[a.out0 + row] = A[a.res0 + row] + (y0 + conv) * 0.4472135954999579f;
             }
             {
@@ -1793,6 +1798,7 @@ kernel void k_moe_down2_q2(device const uchar * W [[buffer(0)]], device const uc
                 const float h0 = h[0], h1 = h[1], h2 = h[2];
                 const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y1;
                 h[0] = h1; h[1] = h2; h[2] = y1;
+                if (a.hist_stride != 0) { device float * hh = H + a.hist_off + a.hist_stride + row * 3; hh[0] = h[0]; hh[1] = h[1]; hh[2] = h[2]; }
                 A[a.out1 + row] = A[a.res1 + row] + (y1 + conv) * 0.4472135954999579f;
             }
         }
@@ -1800,7 +1806,7 @@ kernel void k_moe_down2_q2(device const uchar * W [[buffer(0)]], device const uc
 }
 
 kernel void k_moe_down2(device const uchar * W [[buffer(0)]], device const uchar * W2 [[buffer(8)]], device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
-                        device float * CS [[buffer(4)]], constant Moe2Args & a [[buffer(5)]],
+                        device float * CS [[buffer(4)]], device float * H [[buffer(9)]], constant Moe2Args & a [[buffer(5)]],
                         uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
@@ -1839,6 +1845,7 @@ kernel void k_moe_down2(device const uchar * W [[buffer(0)]], device const uchar
                 const float h0 = h[0], h1 = h[1], h2 = h[2];
                 const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y0;
                 h[0] = h1; h[1] = h2; h[2] = y0;
+                if (a.hist_stride != 0) { device float * hh = H + a.hist_off + row * 3; hh[0] = h[0]; hh[1] = h[1]; hh[2] = h[2]; }
                 A[a.out0 + row] = A[a.res0 + row] + (y0 + conv) * 0.4472135954999579f;
             }
             {
@@ -1846,6 +1853,7 @@ kernel void k_moe_down2(device const uchar * W [[buffer(0)]], device const uchar
                 const float h0 = h[0], h1 = h[1], h2 = h[2];
                 const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y1;
                 h[0] = h1; h[1] = h2; h[2] = y1;
+                if (a.hist_stride != 0) { device float * hh = H + a.hist_off + a.hist_stride + row * 3; hh[0] = h[0]; hh[1] = h[1]; hh[2] = h[2]; }
                 A[a.out1 + row] = A[a.res1 + row] + (y1 + conv) * 0.4472135954999579f;
             }
         }
