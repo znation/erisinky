@@ -462,9 +462,8 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
             let ckpt = best_src.and_then(|s| lanes[s].checkpoints.iter().find(|c| c.len == base).map(|c| (c.cs.clone(), Arc::clone(&c.swa))));
             if base > 0 {
                 if let (Some(src), Some((cs, swa))) = (best_src, ckpt.as_ref()) {
-                    if src != li { eng.copy_kv_seq(li, src); }
+                    if src != li { eng.copy_kv_prefix(li, src, base); }
                     eng.restore_cs_bytes_seq(li, cs);
-                    eng.zero_kv_after(li, base);
                     eng.restore_swa_bytes_seq(li, swa);
                 }
             } else {
@@ -517,12 +516,14 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
             let mut pos = [0usize; 4];
             let mut active = 0usize;
             let mut active_lane = 0usize;
+            let mut active_seqs: Vec<usize> = Vec::with_capacity(4);
             let mut maxpos = 0usize;
             for (i, l) in lanes.iter().enumerate() {
                 if let Some(a) = &l.act {
                     if a.ended || a.gone || a.gen.len() >= a.max || l.pos + 1 >= o.ctx { continue; }
                     active += 1;
                     active_lane = i;
+                    active_seqs.push(i);
                     pos[i] = l.pos;
                 } else {
                     pos[i] = if l.pos > 0 { l.pos - 1 } else { 0 };
@@ -542,6 +543,10 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
                     // One lane: run the single-row decode against its own K/V, conv state and logits.
                     // The four-row step still computes the three parked rows and costs ~1.7x here.
                     eng.encode_step_seq(&cb, active_lane, pos[active_lane], true, true);
+                } else if active == 2 && std::env::var("INK_STEP4_TWO").is_err() {
+                    // Two lanes: one dense weight read, two-row attention/MoE. Do not compute the
+                    // two parked rows that encode_step4 would.
+                    eng.encode_step2_seqs(&cb, [active_seqs[0], active_seqs[1]], [pos[active_seqs[0]], pos[active_seqs[1]]], true, true);
                 } else {
                     eng.encode_step4(&cb, pos, true, true);
                 }
