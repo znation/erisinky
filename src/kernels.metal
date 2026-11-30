@@ -291,9 +291,9 @@ kernel void k_mix(device const uchar * PB [[buffer(1)]], device float * A [[buff
             for (uint i = 0; i < 6; i++) sc[i] = sc[i] / den * rr[i];
             #pragma unroll
             for (int k = 0; k < 3; k++) { float acc = 0; for (uint i = 0; i < 6; i++) acc += sc[i] * s[i][k]; o[q][k] = acc; }
-            if (J.dbg_off >= 0 && tgp.y == 0 && q == 0) {
+            if (J.dbg_off >= 0 && tid == 0 && tgp.y == 0 && q == 0) {
                 A[J.dbg_off + 0] = float(nS); A[J.dbg_off + 1] = float(nQ);
-                A[J.dbg_off + 2] = s[0][0]; A[J.dbg_off + 3] = s[0][1]; A[J.dbg_off + 4] = s[0][2];
+                A[J.dbg_off + 2] = A[J.s_off[0] + 0]; A[J.dbg_off + 3] = A[J.s_off[0] + 1]; A[J.dbg_off + 4] = A[J.s_off[0] + 2];
                 A[J.dbg_off + 5] = sc[0]; A[J.dbg_off + 6] = den;
                 A[J.dbg_off + 7] = o[0][0]; A[J.dbg_off + 8] = o[0][1]; A[J.dbg_off + 9] = o[0][2];
                 A[J.dbg_off + 16] = float(tgp.x);

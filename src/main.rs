@@ -564,7 +564,7 @@ fn vdiag(o: &Opts) {
             ebs.reserve(lenb + 12, true);
             ebs.ensure_batch(8);
             eprintln!("[bisect-dbg] k={k} PRE-verify last_out={} last_mid={} (after prefill)", ebs.last_out.get(), ebs.last_mid.get());
-            if std::env::var("INK_MIXDBG").is_ok() && k == 1 { ebs.mix_dbg.set(ebs.batch_kdyn() as i32); }
+            if std::env::var("INK_MIXDBG").is_ok() { ebs.mix_dbg.set(ebs.batch_kdyn() as i32); }
             ebs.stop.set(k);
             ebs.reset_done();
             let cb = ebs.gpu.cmd();
