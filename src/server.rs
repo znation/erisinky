@@ -320,7 +320,7 @@ fn prefill(eng: &Engine, lane: &mut Lane, li: usize, toks: &[u32], base: usize) 
         let t = (toks.len() - p).min(PF_CHUNK).min(eng.chunk);
         let last = p + t == toks.len();
         let cb = eng.gpu.cmd();
-        eng.encode_prefill_seq(&cb, li, p, t, last, true);
+        eng.encode_prefill_seq(&cb, li, p, t, last, true, last);
         cb.commit();
         cb.waitUntilCompleted();
         if !matches!(cb.status(), objc2_metal::MTLCommandBufferStatus::Completed) {
@@ -400,13 +400,6 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
             let li = best.map(|(_, i)| i)
                 .unwrap_or_else(|| (0..4).filter(|&i| lanes[i].act.is_none()).min_by_key(|&i| lanes[i].used).unwrap());
             let base = best.map(|(n, _)| n).unwrap_or(0);
-            if base == 0 && lanes.iter().all(|l| l.act.is_none()) {
-                // A cache miss after a decode step needs the K/V and conv state cleared;
-                // otherwise the full prefill runs against stale batched-decode state.
-                eng.reset();
-                for l in lanes.iter_mut() { l.cache_len = 0; }
-            }
-            eprintln!("[serve] admit n={n} base={base} lane={li} caches={:?}", lanes.iter().map(|l| l.cache_len).collect::<Vec<_>>());
             let lane = &mut lanes[li];
             lane.used = tick;
             if base == 0 { lane.cache_len = 0; }
@@ -425,7 +418,6 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
             eng.set_tokens_seq(li, n, &[tok]);
             lane.tokens.push(tok);
             lane.pos = n;
-            eng.snapshot_cs_seq(li);
             lane.cache_len = n;
             let mut a = Active { job, sampler, parser: Parser::new(), gen: Vec::new(), max, prompt_tokens: n, base,
                                  ended: false, gone: false, t0, t_dec: Some(Instant::now()), prefill_s: tp.elapsed().as_secs_f64(),

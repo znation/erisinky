@@ -67,17 +67,6 @@ impl Gpu {
     }
 
     pub fn cmd(&self) -> CmdBuf { self.queue.commandBufferWithUnretainedReferences().expect("cmdbuf") }
-
-    /// Device-to-device copy, committed and waited. Used for prompt-cache state so the
-    /// snapshot never round-trips through the CPU.
-    pub fn blit_copy(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, len: usize) {
-        let cb = self.cmd();
-        let bl = cb.blitCommandEncoder().expect("blit encoder");
-        unsafe { bl.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(src, src_off, dst, dst_off, len); }
-        bl.endEncoding();
-        cb.commit();
-        cb.waitUntilCompleted();
-    }
 }
 
 pub struct Enc {

@@ -1775,3 +1775,11 @@ kernel void k_down_probe(device const uchar * W [[buffer(0)]], device const ucha
     down_rows<1>(eb, 0, a.row_bytes, a.type, 0, xv, 1.0f, acc);
     if (lane == 0) A[a.out_off] = acc[0];
 }
+
+// prompt-cache state copy: cs seq slice -> per-lane cache (and reverse)
+kernel void k_cs_copy(device const float * src [[buffer(0)]],
+                      device float * dst [[buffer(1)]],
+                      constant uint & n [[buffer(2)]],
+                      uint gid [[thread_position_in_grid]]) {
+    if (gid < n) dst[gid] = src[gid];
+}

@@ -414,7 +414,7 @@ fn duo(o: &Opts) {
         while p0 < t.len() {
             let n = (t.len() - p0).min(eng.chunk);
             let cb = eng.gpu.cmd();
-            eng.encode_prefill_seq(&cb, r, p0, n, p0 + n == t.len(), true);
+            eng.encode_prefill_seq(&cb, r, p0, n, p0 + n == t.len(), true, false);
             cb.commit();
             cb.waitUntilCompleted();
             if !matches!(cb.status(), objc2_metal::MTLCommandBufferStatus::Completed) {
@@ -519,7 +519,7 @@ fn quad(o: &Opts) {
         while p0 < t.len() {
             let n = (t.len() - p0).min(eng.chunk);
             let cb = eng.gpu.cmd();
-            eng.encode_prefill_seq(&cb, r, p0, n, p0 + n == t.len(), true);
+            eng.encode_prefill_seq(&cb, r, p0, n, p0 + n == t.len(), true, false);
             cb.commit();
             cb.waitUntilCompleted();
             if !matches!(cb.status(), objc2_metal::MTLCommandBufferStatus::Completed) {

@@ -85,7 +85,7 @@ pub const KERNELS: &[&str] = &[
     "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_q1", "k_attn_combine", "k_cs_restore",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
-    "k_probe", "k_probe2", "k_dot_probe", "k_down_probe", "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_attn_b8", "k_attn_b1", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
+    "k_probe", "k_probe2", "k_dot_probe", "k_down_probe", "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_attn_b8", "k_attn_b1", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_bt", "k_ctrl_apply_b", "k_cs_copy", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_touch", "k_mv2", "k_mv4", "k_moe_union4", "k_moe_gu4", "k_moe_down4_q2", "k_moe_union", "k_moe_gu2", "k_moe_down2", "k_moe_down2_q2", "k_attn_q1_2", "k_attn_combine2",
 ];
 
@@ -1352,15 +1352,23 @@ impl Engine {
     }
 
 
-    /// Snapshot one sequence's conv state on the GPU (prompt cache; the K/V prefix stays in place).
-    pub fn snapshot_cs_seq(&self, seq: usize) {
-        let per = self.cs.length() / self.nseq;
-        self.gpu.blit_copy(&self.cs, seq * per, &self.cs_cache[seq], 0, per);
+    fn cs_copy(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, bytes: usize) {
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        e.pso(&self.gpu.pso("k_cs_copy"));
+        e.buf(src, src_off, 0);
+        e.buf(dst, dst_off, 1);
+        let n = (bytes / 4) as u32;
+        e.bytes(&n, 2);
+        e.dispatch((((bytes / 4) as usize).div_ceil(1024), 1, 1), 256);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
     }
     /// Restore a `snapshot_cs_seq` copy. The GPU must be idle.
     pub fn restore_cs_seq(&self, seq: usize) {
         let per = self.cs.length() / self.nseq;
-        self.gpu.blit_copy(&self.cs_cache[seq], 0, &self.cs, seq * per, per);
+        self.cs_copy(&self.cs_cache[seq], 0, &self.cs, seq * per, per);
     }
     /// Clear one sequence's conv state. K/V is overwritten by the next prefill; zeroing the
     /// whole K/V cache here costs a multi-second Metal page stall on a 16 GB M1.
@@ -3275,10 +3283,11 @@ impl Engine {
 
     /// Encode prefill of `t` tokens (toks[p0..p0+t]) as one batch. Optionally computes logits/argmax for the last token.
     pub fn encode_prefill(&self, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool) {
-        self.encode_prefill_seq(cb, 0, p0, t, logits, argmax)
+        self.encode_prefill_seq(cb, 0, p0, t, logits, argmax, false)
     }
-    /// the same for sequence `seq` (its own K/V cache, conv state and token history); logits/argmax land in its slot
-    pub fn encode_prefill_seq(&self, cb: &CmdBuf, seq: usize, p0: usize, t: usize, logits: bool, argmax: bool) {
+    /// the same for sequence `seq` (its own K/V cache, conv state and token history); logits/argmax land in its slot.
+    /// `snap` copies the resulting conv state to the prompt-cache slot inside this command buffer.
+    pub fn encode_prefill_seq(&self, cb: &CmdBuf, seq: usize, p0: usize, t: usize, logits: bool, argmax: bool, snap: bool) {
         assert!(t >= 1 && t <= self.chunk && p0 + t <= self.kv_capacity(), "K/V capacity: call reserve() first");
         assert!(t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
         let e = Enc::new(cb);
@@ -3355,6 +3364,16 @@ impl Engine {
                 self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
                 self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
             }
+        }
+        if snap {
+            e.barrier();
+            let per = self.cs.length() / self.nseq;
+            let n = (per / 4) as u32;
+            e.pso(&self.gpu.pso("k_cs_copy"));
+            e.buf(&self.cs, seq * per, 0);
+            e.buf(&self.cs_cache[seq], 0, 1);
+            e.bytes(&n, 2);
+            e.dispatch(((n as usize).div_ceil(1024), 1, 1), 256);
         }
         e.end();
     }
