@@ -1382,6 +1382,7 @@ impl Engine {
     pub fn batch_agh(&self) -> u32 { self.ba.get().agh }
     pub fn batch_inp0(&self) -> u32 { self.ba.get().inp[0] }
     pub fn batch_q(&self) -> u32 { self.ba.get().q }
+    pub fn batch_xh0(&self) -> u32 { self.ba.get().xh[0] }
     /// dev only (vdiag): read pointer into the swa KV scratch (buffer 3)
     pub fn kv_swa_ptr(&self) -> *const u8 { self.kv_swa.borrow().contents().as_ptr() as *const u8 }
     /// dev only (vdiag): the conv-state buffer (buffer 4, CS)

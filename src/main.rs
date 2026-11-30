@@ -582,6 +582,17 @@ fn vdiag(o: &Opts) {
                 }
             }
             if k == 1 {
+                // LAYER-0 INPUT at real precision: decode ar.inp (f32) vs batch b.xh (fp16)
+                {
+                    let da = ed.arena_ptr();
+                    let ba = ebs.arena_ptr();
+                    let di = unsafe { std::slice::from_raw_parts(da.add(ed.ar.inp[0] as usize), 64) };
+                    let bi = unsafe { std::slice::from_raw_parts((ba as *const u16).add(ebs.batch_xh0() as usize * 2), 64) };
+                    let h2f = |h: u16| f32::from_bits(((h as u32) << 16) as u32);
+                    let mut ss = 0.0f32; let mut mx = 0.0f32;
+                    for i in 0..64 { let d = di[i] - h2f(bi[i]); ss += d*d; if d.abs() > mx { mx = d.abs(); } }
+                    eprintln!("[xin] decode inp0 (f32) vs batch xh0 (fp16): rmse={:.6} max={:.6} d0..3={:.4} {:.4} {:.4} {:.4} b0..3={:.4} {:.4} {:.4} {:.4}", (ss/64.0f32).sqrt(), mx, di[0],di[1],di[2],di[3], h2f(bi[0]),h2f(bi[1]),h2f(bi[2]),h2f(bi[3]));
+                }
                 // EMBEDDING + TOKEN at row 0: decode vec0 vs batch vec0
                 {
                     let da = ed.arena_ptr();
