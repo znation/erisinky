@@ -1378,6 +1378,7 @@ impl Engine {
     pub fn reset_done(&self) { self.done.set(0); }
     /// dev only (vdiag): the batch scratch (swa history + batch keys) offsets
     pub fn batch_sk(&self) -> u32 { self.ba.get().sk }
+    pub fn batch_sink(&self) -> u32 { self.ba.get().sink }
     /// dev only (vdiag): read pointer into the swa KV scratch (buffer 3)
     pub fn kv_swa_ptr(&self) -> *const u8 { self.kv_swa.borrow().contents().as_ptr() as *const u8 }
     pub fn batch_scap(&self) -> usize { EXT + self.ba.get().cap + 2 * KGUARD }

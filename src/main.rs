@@ -555,6 +555,13 @@ fn vdiag(o: &Opts) {
             let lo2 = ebs.last_out.get();
             eprintln!("[bisect-dbg] k={k} batch last_out={} last_mid={}", lo2, ebs.last_mid.get());
             if k == 1 {
+                // sink values: b.sink region (t*NH floats), row 0 heads 0..8
+                {
+                    let a = ebs.arena_ptr();
+                    let so = (ebs.batch_sink() as usize);
+                    let s = unsafe { std::slice::from_raw_parts(a.add(so), 16) };
+                    eprintln!("[sink] row0 heads0..15: {:?}", &s[..8]);
+                }
                 // full scratch scan: find the first 16-run of nonzero halves
                 {
                     let vs = ebs.arena_ptr() as *const u16;
