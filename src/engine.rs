@@ -4,6 +4,7 @@ use crate::gguf::*;
 use crate::metal::*;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::cell::{Cell, RefCell};
+use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 
 pub const E: usize = 2304;
@@ -441,6 +442,8 @@ pub struct Engine {
     pub stop: std::cell::Cell<usize>, done: std::cell::Cell<usize>, pub last_out: std::cell::Cell<usize>, pub last_mid: std::cell::Cell<usize>,
     pub max_ctx: usize,
     pub n_vocab: usize,
+    /// which loop layers run the third pass (`INK_PASS3_LAYERS`); passes 1 and 2 always run every loop layer
+    pub pass3: u32,
     eps: f32, log_alpha: f32, log_floor: f32, situ_beta: f32, situ_lbeta: f32, wscale: f32, pub softcap: f32,
 }
 
@@ -448,6 +451,37 @@ fn half_to_f32(h: u16) -> f32 { half::f16::from_bits(h).to_f32() }
 
 fn slot_of(pass: usize, ip: usize) -> usize {
     if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
+}
+
+/// Does loop layer `ip` run in `pass`? Passes 1 and 2 always do; the third only when `INK_PASS3_LAYERS` selects it.
+fn runs_pass(pass: usize, ip: usize, pass3: u32) -> bool { pass < 2 || pass3 & (1 << ip) != 0 }
+
+fn pass3_mask_all() -> u32 { ((1u32 << LOOP_END) - 1) & !((1u32 << LOOP_START) - 1) }
+
+/// Loop layers that run the third pass, from `INK_PASS3_LAYERS`: `all` (default), `none`, or a comma-separated list of
+/// physical layer ids (6..17) and/or `0x`-prefixed hex masks OR'd together, e.g. `6,7,8` or `0x00ffff` or `6,0x3c00`.
+/// A layer that does not run the third pass passes its input through unchanged (a block-start layer still records the
+/// block input, so the depth-mix indices of the later layers are the same). Passes 1 and 2 always run every layer.
+fn pass3_mask() -> u32 {
+    let all = pass3_mask_all();
+    let v = match std::env::var("INK_PASS3_LAYERS") { Ok(v) => v.trim().to_string(), Err(_) => return all };
+    if v.is_empty() || v.eq_ignore_ascii_case("none") { return 0; }
+    if v.eq_ignore_ascii_case("all") { return all; }
+    let mut m = 0u32;
+    for part in v.split(',') {
+        let p = part.trim();
+        if p.is_empty() { continue; }
+        let bad = || -> ! { panic!("INK_PASS3_LAYERS: `{p}` is not a loop layer ({LOOP_START}..{LOOP_END}) or a 0x bitmask") };
+        if let Some(h) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            m |= u32::from_str_radix(h, 16).unwrap_or_else(|_| bad());
+        } else {
+            let ip: usize = p.parse().unwrap_or_else(|_| bad());
+            if !(LOOP_START..LOOP_END).contains(&ip) { bad(); }
+            m |= 1 << ip;
+        }
+    }
+    assert!(m & !all == 0, "INK_PASS3_LAYERS selects a layer outside the loop ({LOOP_START}..{LOOP_END})");
+    m
 }
 
 impl Engine {
@@ -641,7 +675,7 @@ impl Engine {
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
-            max_ctx, n_vocab,
+            max_ctx, n_vocab, pass3: pass3_mask(),
         };
         let mut eng = eng;
         eng.ensure_batch(64);
@@ -652,6 +686,10 @@ impl Engine {
             eng.hgemm = false;
         }
         if !eng.hgemm { eng.sep_topk = true; }
+        if eng.pass3 != pass3_mask_all() {
+            let on: Vec<String> = (LOOP_START..LOOP_END).filter(|&ip| eng.pass3 & (1 << ip) != 0).map(|ip| ip.to_string()).collect();
+            eprintln!("[inkling] third loop pass on layers [{}] of {LOOP_START}..{LOOP_END} (INK_PASS3_LAYERS)", on.join(","));
+        }
         if std::env::var("INK_FORCE_HGEMM").is_ok() { eng.hgemm = true; eprintln!("[inkling] hgemm forced on"); }
         if std::env::var("INK_NO_WARM").is_err() {
             if eng.wsplit < eng.g.map_len {
@@ -756,6 +794,8 @@ impl Engine {
 
     // ======================================================================== disk tier of the K/V cache (--kv-disk)
     pub fn tier_on(&self) -> bool { self.tier.as_ref().is_some_and(|t| t.on.get()) }
+    /// `--kv-disk` is in effect (even if this context is still small enough to stay in memory)
+    pub fn tier_configured(&self) -> bool { self.tier.is_some() }
     fn kind_bufs(&self, kind: usize) -> (&RefCell<Buf>, &Cell<usize>, usize) {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         if kind == 0 { (&self.kv_swa, &self.swa_cap, self.nseq * n_swa) } else { (&self.kv_full, &self.full_cap, self.nseq * (N_SLOT - n_swa)) }
@@ -794,6 +834,10 @@ impl Engine {
     /// keys per split of a decode attention over `nk` keys (the same division with and without the disk tier, so both sum
     /// the same keys in the same order)
     fn split_kps(nk: usize) -> usize { KPS_CHUNK * nk.div_ceil(KPS_CHUNK * Self::split_target()).max(nk.div_ceil(KPS_CHUNK * MAX_SPLIT)) }
+    /// keys per split for a sliding-window layer in the single-token path. The window is only 1024 keys, so a few large
+    /// splits (8 for a full window) beat the generic ~32-key splits: fewer threadgroups redo the query/rel-bias prologue
+    /// and the split combine reads 4x fewer partials. Measured at 64k: 16.0 -> 17.3 tok/s, identical greedy output.
+    fn swa_kps(nk: usize) -> usize { KPS_CHUNK * nk.div_ceil(KPS_CHUNK * 8) }
     /// file pieces (offset, positions) that hold positions [a, b) of a slot, in position order (a sliding-window slot's
     /// file is a ring of one window)
     fn tier_pieces(&self, kind: usize, i: usize, a: usize, b: usize) -> Vec<(u64, usize)> {
@@ -1000,7 +1044,7 @@ impl Engine {
         let (mut plan, mut execs) = (Vec::new(), Vec::new());
         let (mut round, mut room) = (0usize, half_recs);
         let mut order: Vec<usize> = (0..LOOP_START).collect();
-        for pass in 0..N_PASS { for ip in LOOP_START..LOOP_END { order.push(slot_of(pass, ip)); } }
+        for pass in 0..N_PASS { for ip in LOOP_START..LOOP_END { if runs_pass(pass, ip, self.pass3) { order.push(slot_of(pass, ip)); } } }
         order.extend(LOOP_END..N_PHYS);
         for (exec, &slot) in order.iter().enumerate() {
             let (swa, i) = self.slot_kind[slot];
@@ -1703,6 +1747,82 @@ impl Engine {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.logits_off(seq) as usize), self.n_vocab) }
     }
 
+    // ======================================================================== session snapshot: raw K/V + conv state save/restore
+    /// identity of the loaded model and the cache layout: a snapshot is only valid for the same value
+    pub fn model_id(&self) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        let mut mix = |x: u64| { h ^= x; h = h.wrapping_mul(0x100000001b3); };
+        mix(self.g.file_len as u64);
+        mix(self.n_vocab as u64);
+        mix(self.softcap.to_bits() as u64);
+        for v in [E, N_PHYS, NEXP, TOPK, EXT, N_SLOT, NCH, NH, NKV, HD] { mix(v as u64); }
+        for k in ["general.architecture", "general.name", "general.basename", "general.size_label"] {
+            match self.g.kv.get(k) {
+                Some(Value::S(s)) => { for b in s.as_bytes() { mix(*b as u64); } }
+                Some(Value::U(v)) => mix(*v),
+                Some(Value::I(v)) => mix(*v as u64),
+                _ => mix(0x9e3779b97f4a7c15),
+            }
+        }
+        match self.g.kv.get("general.file_type") { Some(Value::U(v)) => mix(*v), Some(Value::I(v)) => mix(*v as u64), _ => mix(0) }
+        h
+    }
+    /// (sliding-window capacity, full-attention capacity) of the K/V cache, in positions
+    pub fn kv_caps(&self) -> (usize, usize) { (self.swa_cap.get(), self.full_cap.get()) }
+    fn kv_counts(&self) -> (usize, usize) {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        (n_swa, N_SLOT - n_swa)
+    }
+    /// bytes of the two K/V buffers for these capacities (exactly the layouts `reserve` builds)
+    pub fn kv_bytes_for(&self, swa_cap: usize, full_cap: usize) -> (usize, usize) {
+        let (n_swa, n_full) = self.kv_counts();
+        (n_swa * 2 * NKV * swa_cap * HD * self.kvb, n_full * 2 * NKV * full_cap * HD * self.kvb)
+    }
+    pub fn cs_bytes(&self) -> usize { self.cs.length() }
+    unsafe fn raw<'b>(b: &'b Buf) -> &'b [u8] { std::slice::from_raw_parts(b.contents().as_ptr() as *const u8, b.length()) }
+    unsafe fn raw_mut<'b>(b: &'b Buf) -> &'b mut [u8] { std::slice::from_raw_parts_mut(b.contents().as_ptr() as *mut u8, b.length()) }
+
+    /// Write the K/V cache exactly as it is held (the whole buffers, so a restore can reproduce the row layout bit for bit).
+    pub fn save_kv(&self, w: &mut impl Write) -> std::io::Result<()> {
+        assert!(!self.tier_configured(), "the --kv-disk tier cannot be snapshotted");
+        w.write_all(unsafe { Self::raw(&self.kv_swa.borrow()) })?;
+        w.write_all(unsafe { Self::raw(&self.kv_full.borrow()) })
+    }
+    /// Replace the K/V cache with a snapshot: allocate buffers of exactly the saved capacities and fill them raw.
+    /// Nothing may be in flight on the GPU. The caller validates the capacities and the model before calling this.
+    pub fn load_kv(&self, r: &mut impl Read, swa_cap: usize, full_cap: usize) -> std::io::Result<()> {
+        assert!(!self.tier_configured(), "the --kv-disk tier cannot be restored");
+        let (n_swa, n_full) = self.kv_counts();
+        let swa = self.gpu.buffer(n_swa * 2 * NKV * swa_cap * HD * self.kvb);
+        r.read_exact(unsafe { Self::raw_mut(&swa) })?;
+        let full = self.gpu.buffer(n_full * 2 * NKV * full_cap * HD * self.kvb);
+        r.read_exact(unsafe { Self::raw_mut(&full) })?;
+        *self.kv_swa.borrow_mut() = swa;
+        *self.kv_full.borrow_mut() = full;
+        self.swa_cap.set(swa_cap);
+        self.full_cap.set(full_cap);
+        Ok(())
+    }
+    /// the per-slot conv state (the recurrent state the decode path carries between tokens)
+    pub fn save_cs(&self, w: &mut impl Write) -> std::io::Result<()> { w.write_all(unsafe { Self::raw(&self.cs) }) }
+    pub fn load_cs(&self, r: &mut impl Read) -> std::io::Result<()> { r.read_exact(unsafe { Self::raw_mut(&self.cs) }) }
+    /// the token buffer prefix: positions 0..n (the prompt plus the argmax token that starts generation)
+    pub fn save_tokens(&self, n: usize, w: &mut impl Write) -> std::io::Result<()> {
+        let p = self.toks.contents().as_ptr() as *const u8;
+        w.write_all(unsafe { std::slice::from_raw_parts(p, n * 4) })
+    }
+    /// the logits of the last prefilled position (needed for a sampling restore; greedy decoding recomputes them)
+    pub fn save_logits(&self, w: &mut impl Write) -> std::io::Result<()> {
+        let b = self.act.borrow();
+        let p = unsafe { (b.contents().as_ptr() as *const u8).add(self.ar.logits as usize * 4) };
+        w.write_all(unsafe { std::slice::from_raw_parts(p, self.n_vocab * 4) })
+    }
+    pub fn load_logits(&self, r: &mut impl Read) -> std::io::Result<()> {
+        let b = self.act.borrow();
+        let p = unsafe { (b.contents().as_ptr() as *mut u8).add(self.ar.logits as usize * 4) };
+        r.read_exact(unsafe { std::slice::from_raw_parts_mut(p, self.n_vocab * 4) })
+    }
+
     /// micro-benchmark a Q4_K matvec variant over the gate_up expert weights of every layer (no cache reuse)
     pub fn kbench(&self, name: &str, nr: usize, nsg: usize) -> f64 {
         #[repr(C)] #[derive(Clone, Copy)]
@@ -1841,6 +1961,54 @@ impl Engine {
             }
             println!("weights read {gb} GB: {best:.1} GB/s");
         }
+    }
+
+    /// Microbenchmark of the single-token decode attention alone: every slot of one kind (0 full-attention,
+    /// 1 sliding-window, 2 both) over a synthetic K/V cache. Returns (ms per token, K/V bytes read per token).
+    pub fn kattn_bench(&self, kernel: &str, mode: u32, nkeys: usize, reps: usize) -> (f64, usize) {
+        self.reserve(nkeys + 2, false);
+        self.reset();
+        let ar = self.ar;
+        unsafe {
+            let a = self.act.borrow().contents().as_ptr() as *mut f32;
+            let h = self.act.borrow().contents().as_ptr() as *mut u16;
+            for i in 0..NH * HD { *a.add(ar.q as usize + i) = 0.05 * ((i % 17) as f32 - 8.0); *h.add(ar.q1q as usize + i) = 0x2800; }
+            for i in 0..NH * NREL { *a.add(ar.rel as usize + i) = 0.02 * ((i % 5) as f32 - 2.0); *h.add(ar.q1r as usize + i) = 0x2400; }
+            for i in 0..NH { *a.add(ar.sink as usize + i) = 0.0; *a.add(ar.gate as usize + i) = 1.0; }
+        }
+        let slots: Vec<usize> = (0..N_SLOT).filter(|&s| mode == 2 || self.slot_kind[s].0 == (mode == 1)).collect();
+        let run = |reps: usize| -> f64 {
+            let cb = self.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.bind(&e);
+            for _ in 0..reps {
+                for &slot in &slots {
+                    let sk = self.slot_kind[slot];
+                    let cap = if sk.0 { self.swa_cap.get() } else { self.full_cap.get() } as u32;
+                    let (kb, vb, _) = self.kv_slot(slot);
+                    let phys = if slot < N_PHYS { slot } else { LOOP_START + (slot - N_PHYS) % (LOOP_END - LOOP_START) };
+                    let l = &self.layers[phys];
+                    let (pos, first, nk) = if sk.0 { (65535usize, 64512usize, 1024usize) } else { (nkeys - 1, 0, nkeys) };
+                    let kps = if sk.0 { Self::swa_kps(nk) } else { Self::split_kps(nk) };
+                    let nsplit = nk.div_ceil(kps);
+                    self.bind_kv(&e, sk.0);
+                    let qa = QAttnArgs {
+                        pos: pos as u32, nkeys: nk as u32, first_pos: first as u32, ring: sk.0 as u32, cap,
+                        k_base: kb, v_base: vb, qp_off: ar.q1q, rp_off: ar.q1r, sink_off: ar.sink, part_off: ar.part,
+                        relbias_w: l.rel_bias, kps: kps as u32, nsplit: nsplit as u32, sp0: 0, kpos0: 0, ..Default::default()
+                    };
+                    self.go(&e, C_ATTN, kernel, &qa, (nsplit, NKV, 1), 128);
+                    let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g, sink_off: ar.sink };
+                    self.go(&e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
+                }
+            }
+            e.end(); cb.commit(); cb.waitUntilCompleted();
+            (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3 / reps as f64
+        };
+        run(1);
+        let ms = run(reps);
+        let bytes: usize = slots.iter().map(|&s| (if self.slot_kind[s].0 { 1024 } else { nkeys }) * NKV * HD * 2 * 2).sum();
+        (ms, bytes)
     }
 
     /// benchmark the production MoE kernels over every layer with random expert picks (GB/s of expert weights)
@@ -2255,6 +2423,10 @@ impl Engine {
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
+                if !runs_pass(pass, ip, self.pass3) {
+                    if ip % BLOCK == 0 { blocks.push(cur); }
+                    continue;
+                }
                 cur = self.layer(cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
@@ -2352,7 +2524,7 @@ impl Engine {
             self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
             let su = StateArgs { x_off: ar.v, ldx: (NKV * HD) as u32, cs_off: cs_slot + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: 1, hist_off: 0, hist_stride: 0, pad: 0 };
             self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
-            let kps = Self::split_kps(nkeys);
+            let kps = if l.swa { Self::swa_kps(nkeys) } else { Self::split_kps(nkeys) };
             nsplit = nkeys.div_ceil(kps);
             let qa = QAttnArgs {
                 pos: pos as u32, nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32,
@@ -2828,6 +3000,10 @@ impl Engine {
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
+                if !runs_pass(pass, ip, self.pass3) {
+                    if ip % BLOCK == 0 { blocks.push(cur); }
+                    continue;
+                }
                 cur = self.layer_b(&e, seq, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);

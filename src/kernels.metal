@@ -1481,7 +1481,8 @@ kernel void k_moe_down(device const uchar * W [[buffer(0)]], device const uchar 
                        uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
-    float acc[DN_NR] = {0, 0};
+    float acc[DN_NR];
+    for (int r = 0; r < DN_NR; r++) acc[r] = 0;
     for (int s = 0; s < 9; s++) {
         const int f = lane + 32 * s, k = f / 36, b = f % 36;
         device const float4 * x4 = (device const float4 *) (A + a.act_off + k * FF + b * 32);

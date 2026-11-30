@@ -14,6 +14,7 @@ use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use sampler::Sampler;
 use session::{Renderer, Session};
 use std::io::{BufRead, Write};
+use std::time::Instant;
 use tokenizer::Tokenizer;
 
 const DEFAULT_MODEL: &str = "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
@@ -42,6 +43,8 @@ options:
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
+  --kv-save PATH    after the prefill, save the session (K/V + conv state + tokens) so `--kv-load` can skip it
+  --kv-load PATH    restore a saved session instead of prefilling; the prompt (if given) must match the snapshot
   --raw             do not apply the chat template; print special tokens
 
 duo (two sequences decoded together, one model, shared weights):
@@ -51,8 +54,9 @@ duo (two sequences decoded together, one model, shared weights):
 
 struct Opts {
     model: String, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
-    system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
+    system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool, prompt_set: bool,
     prompt2: String, out1: String, out2: String,
+    kv_save: Option<String>, kv_load: Option<String>,
 }
 
 fn parse() -> (String, Opts) {
@@ -61,18 +65,21 @@ fn parse() -> (String, Opts) {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut o = Opts { model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
-                       temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false,
-                       prompt2: String::new(), out1: String::new(), out2: String::new() };
+                       temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false, prompt_set: false,
+                       prompt2: String::new(), out1: String::new(), out2: String::new(),
+                       kv_save: None, kv_load: None };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
             "-m" | "--model" => o.model = v(),
-            "-p" | "--prompt" => o.prompt = v(),
+            "-p" | "--prompt" => { o.prompt = v(); o.prompt_set = true; }
             "-p2" | "--prompt2" => o.prompt2 = v(),
             "-f2" | "--file2" => o.prompt2 = std::fs::read_to_string(v()).expect("read prompt file"),
             "--out1" => o.out1 = v(),
             "--out2" => o.out2 = v(),
-            "-f" | "--file" => o.prompt = std::fs::read_to_string(v()).expect("read prompt file"),
+            "-f" | "--file" => { o.prompt = std::fs::read_to_string(v()).expect("read prompt file"); o.prompt_set = true; }
+            "--kv-save" => o.kv_save = Some(v()),
+            "--kv-load" => o.kv_load = Some(v()),
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
             "--raw" => o.raw = true,
@@ -94,6 +101,8 @@ fn parse() -> (String, Opts) {
         }
     }
     if o.seed == 0 { o.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64; }
+    if o.kv_save.is_some() && o.kv_load.is_some() { eprintln!("--kv-save and --kv-load are mutually exclusive"); std::process::exit(2); }
+    if (o.kv_save.is_some() || o.kv_load.is_some()) && cmd != "run" { eprintln!("--kv-save/--kv-load are only supported by `run`"); std::process::exit(2); }
     (cmd, o)
 }
 
@@ -123,17 +132,49 @@ fn run(o: &Opts) {
     if std::env::var("INK_KV_PREALLOC").is_ok() { eng.reserve(o.ctx, false); }     // dev: no cache growth (to compare against)
     let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
-    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
-    let toks = tk.encode(&text, true);
-    eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
-    let first = sess.prefill(&toks);
     let mut out = std::io::stdout();
     let mut r = Renderer::new(!o.hide_thinking, o.raw);
+    let first = if let Some(path) = &o.kv_load {
+        // restore the post-prefill session and skip the prefill entirely
+        let t0 = Instant::now();
+        sess.load_snapshot(path).unwrap_or_else(|e| { eprintln!("[inkling] cannot restore {path}: {e}"); std::process::exit(1); });
+        let restore = t0.elapsed();
+        if o.prompt_set {
+            let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+            let want = tk.encode(&text, true);
+            let got: Vec<u32> = (0..sess.n_past).map(|i| eng.token_at(i)).collect();
+            if want != got {
+                eprintln!("[inkling] {path}: the prompt does not match the snapshot ({} tokens encoded, {} in the snapshot)",
+                          want.len(), got.len());
+                std::process::exit(1);
+            }
+        }
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        eprintln!("[inkling] restored {:.0} MiB session snapshot in {:.0} ms: {} tokens, {}",
+                  size as f64 / 1048576.0, restore.as_secs_f64() * 1e3, sess.n_past, kv_note(&eng, sess.n_past));
+        sess.restored_first()
+    } else {
+        let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+        let toks = tk.encode(&text, true);
+        eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
+        let first = sess.prefill(&toks);
+        if let Some(path) = &o.kv_save {
+            let t0 = Instant::now();
+            let bytes = sess.save_snapshot(path).unwrap_or_else(|e| { eprintln!("[inkling] cannot save {path}: {e}"); std::process::exit(1); });
+            let save = t0.elapsed();
+            eprintln!("[inkling] saved session snapshot {path}: {:.0} MiB in {:.0} ms ({} tokens, {})",
+                      bytes as f64 / 1048576.0, save.as_secs_f64() * 1e3, sess.n_past, kv_note(&eng, sess.n_past));
+        }
+        first
+    };
     sess.generate(first, o.n, &mut sampler, |t| { if !o.quiet { r.push(&tk, t, &mut out); } true });
     r.end(&mut out);
     let s = sess.stats;
-    eprintln!("\n[inkling] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{} | {} at {} tokens",
-              s.prompt_tokens, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64(), s.gen_tokens, s.gen_tokens as f64 / s.gen_time.as_secs_f64(),
+    let prompt = if s.prompt_tokens > 0 {
+        format!("prompt {} tok @ {:.1} tok/s", s.prompt_tokens, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64())
+    } else { "prompt restored from snapshot".to_string() };
+    eprintln!("\n[inkling] {prompt} | generated {} tok @ {:.2} tok/s{} | {} at {} tokens",
+              s.gen_tokens, s.gen_tokens as f64 / s.gen_time.as_secs_f64(),
               if sampler.greedy() { " (greedy)" } else { "" }, kv_note(&eng, sess.n_past), sess.n_past);
 }
 
@@ -210,12 +251,19 @@ fn check(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     let toks: Vec<u32> = std::fs::read_to_string(format!("{}.tokens", o.reference)).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
-    let raw = std::fs::read(format!("{}.logits", o.reference)).unwrap();
     let nv = eng.n_vocab;
-    let reflog: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    // no `.logits` file: just dump our own (INK_LOGITS_OUT) instead of comparing
+    let reflog: Vec<f32> = match std::fs::read(format!("{}.logits", o.reference)) {
+        Ok(raw) => raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+        Err(_) => Vec::new(),
+    };
     // the dump may hold only the last positions (trimmed references): align it to the end of the token list
     assert!(reflog.len() % nv == 0 && reflog.len() <= toks.len() * nv);
-    let first_ref = toks.len() - reflog.len() / nv;
+    let first_ref = if reflog.is_empty() { toks.len() } else { toks.len() - reflog.len() / nv };
+    // dev: INK_LOGITS_OUT=path dumps the softcapped logits of every INK_LOGITS_EVERY-th position (raw f32, in order)
+    let dump = std::env::var("INK_LOGITS_OUT").ok();
+    let every = std::env::var("INK_LOGITS_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize).max(1);
+    let mut dumped: Vec<f32> = Vec::new();
     eng.reset();
     eng.set_tokens(0, &toks);
     // --pf N: prefill the first N tokens as one batch, then decode the rest one by one
@@ -262,6 +310,7 @@ fn check(o: &Opts) {
         }
         let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
         for x in eng.logits() { bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
+        if dump.is_some() && pos % every == 0 { dumped.extend_from_slice(&lg); }
         if pos < first_ref { continue; }
         let r = &reflog[(pos - first_ref) * nv..(pos - first_ref + 1) * nv];
         let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
@@ -275,7 +324,13 @@ fn check(o: &Opts) {
         worst = worst.max(kl);
         println!("pos {pos:3} tok {:6} argmax ours {a1:6} ref {a2:6} {} maxdiff {maxdiff:.4} KL {kl:.6}", toks[pos], if a1 == a2 { "OK " } else { "XX " });
     }
-    println!("argmax agreement {agree}/{} worst KL {worst:.6}", toks.len() - first_ref.max(pf.saturating_sub(1)));
+    if !reflog.is_empty() { println!("argmax agreement {agree}/{} worst KL {worst:.6}", toks.len() - first_ref.max(pf.saturating_sub(1))); }
+    if let Some(p) = &dump {
+        let mut bytes = Vec::with_capacity(dumped.len() * 4);
+        for x in &dumped { bytes.extend_from_slice(&x.to_le_bytes()); }
+        std::fs::write(p, &bytes).unwrap();
+        eprintln!("wrote {} positions x {nv} logits to {p}", dumped.len() / nv);
+    }
     eprintln!("logit bits hash {bits_hash:016x}");
     if eng.tier_on() {
         let (n, (rb, rt)) = (toks.len(), eng.tier_io());
@@ -575,11 +630,10 @@ fn main() {
             let eng = Engine::load(&o.model, 4096);
 
             println!("k_moe_gu   (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_gu", (engine::FF / 4, 8), 128));
-            println!("k_moe_down (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_down", (engine::E / 4, 1), 64));
+            println!("k_moe_down (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_down", (engine::E / 8, 1), 64));
             let l0 = &eng.layers[0];
             println!("layer0 gu: type {} expert_bytes {} row_bytes {} | dn: type {} expert_bytes {} row_bytes {}",
                      l0.gu.ty, l0.gu.expert_bytes, l0.gu.row_bytes, l0.dn.ty, l0.dn.expert_bytes, l0.dn.row_bytes);
-            println!("k_moe_gu2  overlap: {:6.1} GB/s, disjoint: {:6.1} GB/s", eng.kbench_gu2(true), eng.kbench_gu2(false));
             println!("k_moe_gu2  overlap: {:6.1} GB/s, disjoint: {:6.1} GB/s", eng.kbench_gu2(true), eng.kbench_gu2(false));
         }
         "kgemm" => {
@@ -766,6 +820,18 @@ fn main() {
             }
         }
         "bw" => { let eng = Engine::load(&o.model, 4096); eng.bw_weights(); }
+        "kattn" => {
+            // decode attention alone: the 8 full-attention slots, the 40 sliding-window slots, or all of them per token
+            let eng = Engine::load(&o.model, o.ctx);
+            let kerns = std::env::var("INK_AKERNEL").unwrap_or("k_attn_q1".into());
+            let reps: usize = std::env::var("INK_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+            for kern in kerns.split(',') {
+                for (mode, name) in [(0u32, "full"), (1, "swa "), (2, "all ")] {
+                    let (ms, bytes) = eng.kattn_bench(kern, mode, o.ctx - 64, reps);
+                    println!("{kern:>12} {name} {ms:8.3} ms/token  {:6.1} GB/s", bytes as f64 / ms / 1e6);
+                }
+            }
+        }
         "kbench" => {
             let eng = Engine::load(&o.model, 4096);
             if std::env::var("INK_KB_Q4").is_ok() { for (n, nr, nsg) in [("kb_dev_2_2", 2, 2), ("kb_dev_2_4", 2, 4), ("kb_dev_4_2", 4, 2),
