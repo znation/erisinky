@@ -9,6 +9,14 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 pub type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
+
+/// Physical memory footprint of this process, bytes: the mmapped weights, Metal buffers (unified memory) and CPU-side
+/// caches all count. 0 if the kernel refuses the query.
+pub fn process_footprint() -> u64 {
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, &mut info as *mut _ as *mut libc::rusage_info_t) };
+    if rc == 0 { info.ri_phys_footprint } else { 0 }
+}
 pub type Pso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 pub type CmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 
@@ -46,6 +54,11 @@ impl Gpu {
     pub fn buffer(&self, len: usize) -> Buf {
         self.dev.newBufferWithLength_options(len.max(16), MTLResourceOptions::StorageModeShared).expect("alloc buffer")
     }
+
+    /// Bytes of Metal buffers this device currently holds (mapped weights, K/V caches, activations).
+    pub fn allocated(&self) -> u64 { self.dev.currentAllocatedSize() as u64 }
+    /// The driver's recommended working-set ceiling for this machine; allocations near it risk the OOM killer.
+    pub fn working_set(&self) -> u64 { self.dev.recommendedMaxWorkingSetSize() }
 
     pub fn buffer_with(&self, data: &[u8]) -> Buf {
         let b = self.buffer(data.len());
