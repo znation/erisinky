@@ -242,6 +242,41 @@ inline void dot_q2k(device const uchar * const * w, int ngroups, device const fl
 }
 
 
+// one activation vector, but the same float4 weight decode as dot_q2k2 (bit-identical to dot_q2k)
+template <int NR>
+inline void dot_q2k1(device const uchar * const * w, int ngroups, device const float * x0,
+                     ushort lane, thread float * s0) {
+    for (int g = lane; g < ngroups; g += 32) {
+        const int p = g * 16;
+        const int blk = p / 256, rem = p % 256;
+        const int hb = rem / 128, within = rem % 128;
+        const int group = within / 16, j = group / 2, which = group % 2;
+        const int sc_idx = hb * 8 + group;
+        const int qs_idx = hb * 32 + which * 16;
+        const uint shift = 2 * j;
+        float4 xv0[4];
+        for (int i = 0; i < 4; ++i) xv0[i] = *(device const float4 *) (x0 + p + 4 * i);
+        for (int row = 0; row < NR; ++row) {
+            const device uchar * bp = w[row] + (ulong) blk * 84;
+            const float d  = float(*(device const half *) (bp + 80));
+            const float dm = float(*(device const half *) (bp + 82));
+            const uchar sc = *(bp + sc_idx);
+            const float dl = d * (sc & 0xF), ml = dm * (sc >> 4);
+            const device uchar * qp = bp + 16 + qs_idx;
+            float a0 = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const uchar4 q = *(device const uchar4 *) (qp + 4 * i);
+                a0 += (dl * ((q.x >> shift) & 3) - ml) * xv0[i].x;
+                a0 += (dl * ((q.y >> shift) & 3) - ml) * xv0[i].y;
+                a0 += (dl * ((q.z >> shift) & 3) - ml) * xv0[i].z;
+                a0 += (dl * ((q.w >> shift) & 3) - ml) * xv0[i].w;
+            }
+            s0[row] += a0;
+        }
+    }
+}
+
+
 // ---- dual-input versions: one weight read, two independent activation vectors
 template <int NR>
 inline void dot_q2k2(device const uchar * const * w, int ngroups, device const float * x0, device const float * x1,
@@ -301,6 +336,33 @@ inline void dot_q2_02(device const uchar * const * w, int nb, device const float
                 a1 += dot(*(device const float4 *) (xb1 + 4 * j), qf);
             }
             s0[row] += a0 * d; s1[row] += a1 * d;
+        }
+    }
+}
+
+// Q2_0 with four independent activation vectors: each weight byte group is decoded once and
+// dotted with all four inputs (same per-input accumulation order as dot_q2_02, so bit-exact).
+template <int NR>
+inline void dot_q2_04(device const uchar * const * w, int nb, device const float * x0, device const float * x1,
+                      device const float * x2, device const float * x3, ushort lane, thread float * s0, thread float * s1,
+                      thread float * s2, thread float * s3) {
+    for (int i = lane; i < nb; i += 32) {
+        const device float * xb0 = x0 + i * 64, * xb1 = x1 + i * 64, * xb2 = x2 + i * 64, * xb3 = x3 + i * 64;
+        for (short row = 0; row < NR; ++row) {
+            const device uchar * bp = w[row] + (ulong) i * 18;
+            const float d = float(*(device const half *) bp);
+            const device uchar * qp = bp + 2;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const uchar q = qp[j];
+                const float4 qf = float4((int) (q & 3) - 1, (int) ((q >> 2) & 3) - 1,
+                                         (int) ((q >> 4) & 3) - 1, (int) ((q >> 6) & 3) - 1);
+                a0 += dot(*(device const float4 *) (xb0 + 4 * j), qf);
+                a1 += dot(*(device const float4 *) (xb1 + 4 * j), qf);
+                a2 += dot(*(device const float4 *) (xb2 + 4 * j), qf);
+                a3 += dot(*(device const float4 *) (xb3 + 4 * j), qf);
+            }
+            s0[row] += a0 * d; s1[row] += a1 * d; s2[row] += a2 * d; s3[row] += a3 * d;
         }
     }
 }
@@ -1391,29 +1453,6 @@ inline void dot_q2k4(device const uchar * const * w, int ngroups, device const f
     }
 }
 
-template <int NR>
-inline void down_rows4_q2(device const uchar * eb, uint row0, uint row_bytes, int b,
-                          thread const float4 * x0, thread const float4 * x1, thread const float4 * x2, thread const float4 * x3,
-                          float w0, float w1, float w2, float w3, thread float * a0, thread float * a1, thread float * a2, thread float * a3) {
-    for (int rr = 0; rr < NR; rr++) {
-        device const uchar * rowp = eb + (ulong) (row0 + rr) * row_bytes;
-        const device uchar * bp = rowp + (ulong) (b / 2) * 18;
-        const float d = float(*(device const half *) bp);
-        const device uchar * qp = bp + 2 + (b % 2) * 8;
-        const uchar4 qa = *(device const uchar4 *) qp;
-        const uchar4 qb = *(device const uchar4 *) (qp + 4);
-        const uchar q[8] = { qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w };
-        float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uchar v = q[i];
-            const float4 qf = float4((int)(v & 3)-1, (int)((v>>2)&3)-1, (int)((v>>4)&3)-1, (int)((v>>6)&3)-1);
-            s0 += dot(x0[i], qf); s1 += dot(x1[i], qf); s2 += dot(x2[i], qf); s3 += dot(x3[i], qf);
-        }
-        a0[rr] += w0*s0*d; a1[rr] += w1*s1*d; a2[rr] += w2*s2*d; a3[rr] += w3*s3*d;
-    }
-}
-
 struct Union4Args { uint sel0, sel1, sel2, sel3, u_id, u_w0, u_w1, u_w2, u_w3, u_cnt, pad0, pad1; };
 struct Moe4Args {
     uint u_id, u_w0, u_w1, u_w2, u_w3, u_cnt;
@@ -1455,12 +1494,51 @@ kernel void k_moe_gu4(device const uchar * W [[buffer(0)]], device const uchar *
     const ulong base=(ulong(a.gu_hi)<<32|a.gu_lo)+(ulong)e*a.gu_expert_bytes;
     device const uchar * wp[2] = { wptr(W,W2,base+(ulong)i*a.gu_row_bytes), wptr(W,W2,base+(ulong)(FF+i)*a.gu_row_bytes) };
     float s0[2]={0,0}, s1[2]={0,0}, s2[2]={0,0}, s3[2]={0,0};
-    if (a.gu_type == 10) {
-        dot_q2k2<2>(wp,E/16,A+a.x0,A+a.x1,lane,s0,s1);
-        dot_q2k2<2>(wp,E/16,A+a.x2,A+a.x3,lane,s2,s3);
-    } else if (a.gu_type == 42) {
-        dot_q2_02<2>(wp,E/64,A+a.x0,A+a.x1,lane,s0,s1);
-        dot_q2_02<2>(wp,E/64,A+a.x2,A+a.x3,lane,s2,s3);
+    if (a.gu_type == 10 || a.gu_type == 42) {
+        // Only the activation rows actually present in this union slot are evaluated. An
+        // unconditional four-row dot would read four activation vectors per expert, and the union
+        // slots average well under two rows, so the saved weight read would not pay for it.
+        const int m = (w0 != 0 ? 1 : 0) | (w1 != 0 ? 2 : 0) | (w2 != 0 ? 4 : 0) | (w3 != 0 ? 8 : 0);
+        device const float * x0 = A + a.x0, * x1 = A + a.x1, * x2 = A + a.x2, * x3 = A + a.x3;
+        if (a.gu_type == 10) {
+            const int ng = E / 16;
+            switch (m) {
+            case 1: dot_q2k1<2>(wp, ng, x0, lane, s0); break;
+            case 2: dot_q2k1<2>(wp, ng, x1, lane, s1); break;
+            case 3: dot_q2k2<2>(wp, ng, x0, x1, lane, s0, s1); break;
+            case 4: dot_q2k1<2>(wp, ng, x2, lane, s2); break;
+            case 5: dot_q2k2<2>(wp, ng, x0, x2, lane, s0, s2); break;
+            case 6: dot_q2k2<2>(wp, ng, x1, x2, lane, s1, s2); break;
+            case 7: dot_q2k2<2>(wp, ng, x0, x1, lane, s0, s1); dot_q2k1<2>(wp, ng, x2, lane, s2); break;
+            case 8: dot_q2k1<2>(wp, ng, x3, lane, s3); break;
+            case 9: dot_q2k2<2>(wp, ng, x0, x3, lane, s0, s3); break;
+            case 10: dot_q2k2<2>(wp, ng, x1, x3, lane, s1, s3); break;
+            case 11: dot_q2k2<2>(wp, ng, x0, x1, lane, s0, s1); dot_q2k1<2>(wp, ng, x3, lane, s3); break;
+            case 12: dot_q2k2<2>(wp, ng, x2, x3, lane, s2, s3); break;
+            case 13: dot_q2k2<2>(wp, ng, x0, x2, lane, s0, s2); dot_q2k1<2>(wp, ng, x3, lane, s3); break;
+            case 14: dot_q2k2<2>(wp, ng, x1, x2, lane, s1, s2); dot_q2k1<2>(wp, ng, x3, lane, s3); break;
+            default: dot_q2k4<2>(wp, ng, x0, x1, x2, x3, lane, s0, s1, s2, s3); break;
+            }
+        } else {
+            const int ng = E / 64;
+            switch (m) {
+            case 1: dot_q2_0<2>(wp, ng, x0, lane, s0); break;
+            case 2: dot_q2_0<2>(wp, ng, x1, lane, s1); break;
+            case 3: dot_q2_02<2>(wp, ng, x0, x1, lane, s0, s1); break;
+            case 4: dot_q2_0<2>(wp, ng, x2, lane, s2); break;
+            case 5: dot_q2_02<2>(wp, ng, x0, x2, lane, s0, s2); break;
+            case 6: dot_q2_02<2>(wp, ng, x1, x2, lane, s1, s2); break;
+            case 7: dot_q2_02<2>(wp, ng, x0, x1, lane, s0, s1); dot_q2_0<2>(wp, ng, x2, lane, s2); break;
+            case 8: dot_q2_0<2>(wp, ng, x3, lane, s3); break;
+            case 9: dot_q2_02<2>(wp, ng, x0, x3, lane, s0, s3); break;
+            case 10: dot_q2_02<2>(wp, ng, x1, x3, lane, s1, s3); break;
+            case 11: dot_q2_02<2>(wp, ng, x0, x1, lane, s0, s1); dot_q2_0<2>(wp, ng, x3, lane, s3); break;
+            case 12: dot_q2_02<2>(wp, ng, x2, x3, lane, s2, s3); break;
+            case 13: dot_q2_02<2>(wp, ng, x0, x2, lane, s0, s2); dot_q2_0<2>(wp, ng, x3, lane, s3); break;
+            case 14: dot_q2_02<2>(wp, ng, x1, x2, lane, s1, s2); dot_q2_0<2>(wp, ng, x3, lane, s3); break;
+            default: dot_q2_04<2>(wp, ng, x0, x1, x2, x3, lane, s0, s1, s2, s3); break;
+            }
+        }
     } else if (a.gu_type == 12) {
         if (w0!=0) dot_q4k<2>(wp,E/256,A+a.x0,lane,s0);
         if (w1!=0) dot_q4k<2>(wp,E/256,A+a.x1,lane,s1);
@@ -1503,10 +1581,32 @@ kernel void k_moe_down4_q2(device const uchar * W [[buffer(0)]], device const uc
         if (w0==0&&w1==0&&w2==0&&w3==0) continue;
         const int e=(int)A[a.u_id+slot];
         device const uchar * eb=wptr(W,W2,base+(ulong)e*a.dn_expert_bytes);
-        if (w0!=0){device const float4*x=(device const float4*)(A+a.act0+slot*FF+b*32);float4 xv[8];for(int i=0;i<8;i++)xv[i]=x[i];down_rows<DN_NR>(eb,row0,a.dn_row_bytes,42,b,xv,w0,acc0);}
-        if (w1!=0){device const float4*x=(device const float4*)(A+a.act1+slot*FF+b*32);float4 xv[8];for(int i=0;i<8;i++)xv[i]=x[i];down_rows<DN_NR>(eb,row0,a.dn_row_bytes,42,b,xv,w1,acc1);}
-        if (w2!=0){device const float4*x=(device const float4*)(A+a.act2+slot*FF+b*32);float4 xv[8];for(int i=0;i<8;i++)xv[i]=x[i];down_rows<DN_NR>(eb,row0,a.dn_row_bytes,42,b,xv,w2,acc2);}
-        if (w3!=0){device const float4*x=(device const float4*)(A+a.act3+slot*FF+b*32);float4 xv[8];for(int i=0;i<8;i++)xv[i]=x[i];down_rows<DN_NR>(eb,row0,a.dn_row_bytes,42,b,xv,w3,acc3);}
+        const int m=(w0!=0?1:0)|(w1!=0?2:0)|(w2!=0?4:0)|(w3!=0?8:0);
+        #define DNX(i) float4 xv##i[8]; { device const float4 * p = (device const float4 *) (A + a.act##i + slot * FF + b * 32); \
+                                           for (int t = 0; t < 8; ++t) xv##i[t] = p[t]; }
+        #define DN1(i, ai) do { DNX(i); down_rows1_q2<DN_NR>(eb, row0, a.dn_row_bytes, b, xv##i, w##i, ai); } while (0)
+        #define DN2(i, j, ai, aj) do { DNX(i); DNX(j); \
+                                       down_rows2_q2<DN_NR>(eb, row0, a.dn_row_bytes, b, xv##i, xv##j, w##i, w##j, ai, aj); } while (0)
+        switch (m) {
+        case 1: DN1(0, acc0); break;
+        case 2: DN1(1, acc1); break;
+        case 3: DN2(0, 1, acc0, acc1); break;
+        case 4: DN1(2, acc2); break;
+        case 5: DN2(0, 2, acc0, acc2); break;
+        case 6: DN2(1, 2, acc1, acc2); break;
+        case 7: DN2(0, 1, acc0, acc1); DN1(2, acc2); break;
+        case 8: DN1(3, acc3); break;
+        case 9: DN2(0, 3, acc0, acc3); break;
+        case 10: DN2(1, 3, acc1, acc3); break;
+        case 11: DN2(0, 1, acc0, acc1); DN1(3, acc3); break;
+        case 12: DN2(2, 3, acc2, acc3); break;
+        case 13: DN2(0, 2, acc0, acc2); DN1(3, acc3); break;
+        case 14: DN2(1, 2, acc1, acc2); DN1(3, acc3); break;
+        default: DN2(0, 1, acc0, acc1); DN2(2, 3, acc2, acc3); break;
+        }
+        #undef DN1
+        #undef DN2
+        #undef DNX
     }
     for (int rr=0;rr<DN_NR;rr++) {
         const float y0=simd_sum(acc0[rr]), y1=simd_sum(acc1[rr]), y2=simd_sum(acc2[rr]), y3=simd_sum(acc3[rr]);
@@ -1612,6 +1712,29 @@ inline void down_rows2_q2(device const uchar * eb, uint row0, uint row_bytes, in
         }
         a0[rr] += w0 * s0 * d;
         a1[rr] += w1 * s1 * d;
+    }
+}
+
+template <int NR>
+inline void down_rows1_q2(device const uchar * eb, uint row0, uint row_bytes, int b,
+                          thread const float4 * x0, float w0, thread float * a0) {
+    for (int rr = 0; rr < NR; rr++) {
+        device const uchar * rowp = eb + (ulong) (row0 + rr) * row_bytes;
+        const device uchar * bp = rowp + (ulong) (b / 2) * 18;
+        const float d = float(*(device const half *) bp);
+        const device uchar * qp = bp + 2 + (b % 2) * 8;
+        const uchar4 qa = *(device const uchar4 *) qp;
+        const uchar4 qb = *(device const uchar4 *) (qp + 4);
+        const uchar q[8] = { qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w };
+        float s0 = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uchar v = q[i];
+            const float4 qf = float4((int) (v & 3) - 1, (int) ((v >> 2) & 3) - 1,
+                                     (int) ((v >> 4) & 3) - 1, (int) ((v >> 6) & 3) - 1);
+            s0 += dot(x0[i], qf);
+        }
+        a0[rr] += w0 * s0 * d;
     }
 }
 
