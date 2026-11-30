@@ -582,6 +582,34 @@ fn vdiag(o: &Opts) {
                 }
             }
             if k == 1 {
+                // EMBEDDING + TOKEN at row 0: decode vec0 vs batch vec0
+                {
+                    let da = ed.arena_ptr();
+                    let ba = ebs.arena_ptr();
+                    let de = unsafe { std::slice::from_raw_parts(da.add(0), 32) };
+                    let be = unsafe { std::slice::from_raw_parts(ba.add(ebs.batch_vec0() as usize), 32) };
+                    let mut ss = 0.0f32; let mut mx = 0.0f32;
+                    for i in 0..32 { let dd = de[i] - be[i]; ss += dd*dd; if dd.abs() > mx { mx = dd.abs(); } }
+                    eprintln!("[emb0] rmse={:.5} max={:.5} d0..3={:.3} {:.3} {:.3} {:.3} b0..3={:.3} {:.3} {:.3} {:.3}", (ss/32.0f32).sqrt(), mx, de[0],de[1],de[2],de[3], be[0],be[1],be[2],be[3]);
+                    eprintln!("[tok] decode tok@25={} batch tok@25={}", ed.token_at(25), ebs.token_at(25));
+                }
+                // LAYER-0 MIXED INPUT + Q PROJECTION: decode ar.inp[0]/ar.q vs batch b.inp[0]/b.q, row 0
+                {
+                    let da = ed.arena_ptr();
+                    let ba = ebs.arena_ptr();
+                    let cmp = |tag: &str, d: &[f32], b: &[f32]| {
+                        let mut ss = 0.0f32; let mut mx = 0.0f32;
+                        let n = d.len().min(b.len());
+                        for i in 0..n { let dd = d[i] - b[i]; ss += dd*dd; if dd.abs() > mx { mx = dd.abs(); } }
+                        eprintln!("[{tag}] rmse={:.5} max={:.5} d0..3={:.3} {:.3} {:.3} {:.3} b0..3={:.3} {:.3} {:.3} {:.3}", (ss / n as f32).sqrt(), mx, d[0],d[1],d[2],d[3], b[0],b[1],b[2],b[3]);
+                    };
+                    let di = unsafe { std::slice::from_raw_parts(da.add(ed.ar.inp[0] as usize), 64) };
+                    let bi = unsafe { std::slice::from_raw_parts(ba.add(ebs.batch_inp0() as usize), 64) };
+                    cmp("inp0", di, bi);
+                    let dq = unsafe { std::slice::from_raw_parts(da.add(ed.ar.q as usize), 64) };
+                    let bq = unsafe { std::slice::from_raw_parts(ba.add(ebs.batch_q() as usize), 64) };
+                    cmp("q0", dq, bq);
+                }
                 // LAYER-0 RESIDUAL (postconv out) direct: decode Arena::vec(last_out) vs batch vec(2) row0
                 {
                     let doff = ed.last_out.get() * 2304;
