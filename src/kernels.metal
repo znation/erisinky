@@ -296,6 +296,8 @@ kernel void k_mix(device const uchar * PB [[buffer(1)]], device float * A [[buff
                 A[J.dbg_off + 2] = A[J.s_off[0] + 0]; A[J.dbg_off + 3] = A[J.s_off[0] + 1]; A[J.dbg_off + 4] = A[J.s_off[0] + 2];
                 A[J.dbg_off + 5] = sc[0]; A[J.dbg_off + 6] = den;
                 A[J.dbg_off + 7] = o[0][0]; A[J.dbg_off + 8] = o[0][1]; A[J.dbg_off + 9] = o[0][2];
+                A[J.dbg_off + 10] = A[J.s_off[1] + 0]; A[J.dbg_off + 11] = A[J.s_off[1] + 1]; A[J.dbg_off + 12] = A[J.s_off[1] + 2];
+                A[J.dbg_off + 13] = sc[1];
                 A[J.dbg_off + 16] = float(tgp.x);
                 A[J.dbg_off + 17] = s[1][0];
             }

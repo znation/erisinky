@@ -718,12 +718,12 @@ fn vdiag(o: &Opts) {
                     let ba = ebs.arena_ptr();
                     let h2f = |h: u16| f32::from_bits(((h as u32) << 16) as u32);
                     let di = unsafe { std::slice::from_raw_parts(da.add(ed.ar.inp[0] as usize), 64) };
-                    let bi = unsafe { std::slice::from_raw_parts((ba as *const u16).add(ebs.batch_xh0() as usize), 64) };
-                    let bf = unsafe { std::slice::from_raw_parts(ba.add(ebs.batch_inp0() as usize), 16) };
-                    let h2f = |h: u16| f32::from_bits(((h as u32) << 16) as u32);
-                    let mut ss = 0.0f32; let mut mx = 0.0f32;
-                    for i in 0..64 { let d = di[i] - h2f(bi[i]); ss += d * d; if d.abs() > mx { mx = d.abs(); } }
-                    eprintln!("[k2-xin] layer1 mixed-in rmse={:.5} max={:.5} d0..3={:.4} {:.4} {:.4} {:.4} b-f32={:.4} {:.4} {:.4} {:.4} b-f16={:.4} {:.4} {:.4} {:.4}", (ss/64.0f32).sqrt(), mx, di[0],di[1],di[2],di[3], bf[0],bf[1],bf[2],bf[3], h2f(bi[0]),h2f(bi[1]),h2f(bi[2]),h2f(bi[3]));
+                    let v0 = ebs.batch_inp0() as usize;
+                    eprintln!("[k2-xin] decode ar.inp[0]= {:.4} {:.4} {:.4} {:.4}", di[0],di[1],di[2],di[3]);
+                    for r in 0..8usize {
+                        let brd = unsafe { std::slice::from_raw_parts(ba.add(v0 + r * engine::E), 4) };
+                        eprintln!("[k2-xin] batch inp0 row{r}: {:.4} {:.4} {:.4} {:.4}", brd[0],brd[1],brd[2],brd[3]);
+                    }
                 }
             }
             let _ = out.flush();
