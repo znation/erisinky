@@ -12,9 +12,6 @@ pub type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub type Pso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 pub type CmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 
-/// default split-K partitions for decode attention on this GPU class; M1 Pro falls back to 8.
-pub static GPU_SPLITS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-
 pub struct Gpu {
     pub dev: Retained<ProtocolObject<dyn MTLDevice>>,
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -32,8 +29,6 @@ impl Gpu {
         let lib = dev
             .newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
             .unwrap_or_else(|e| panic!("Metal compile failed:\n{}", e.localizedDescription()));
-        let name = dev.name().to_string();
-        let _ = GPU_SPLITS.set(if name.contains("Ultra") { 32 } else if name.contains("Max") { 16 } else if name.contains("M1") { 128 } else { 8 });
         let g = Gpu { dev, queue, lib, psos: Default::default() };
         for k in kernels { g.pso(k); }
         g

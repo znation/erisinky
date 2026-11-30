@@ -1,231 +1,235 @@
-# erisinky (`inkling`)
+# inkling
 
-A Rust + hand-fused Metal 4 inference engine for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active MoE) on Apple Silicon, reading GGUF weights directly via zero-copy `mmap`.
+A from-scratch inference engine for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active MoE)
+on Apple Silicon: Rust host + hand-fused Metal kernels, reading the LM Studio GGUF directly (zero-copy mmap).
 
-Beyond stock dense inference (**63 tok/s** decode, **2,200 tok/s** prefill on M5 Pro), `erisinky` implements **Zero-RoPE KV caching & sparse long-context infrastructure** (`Kv256kPool`, TokenDance/KVCOMM multi-agent KV sharing, and the companion [`inkling-ikv`](https://github.com/Eriskii/inkling-ikv) pre-compiled `.ikv` cartridge harness):
+## Results (Apple M5 Pro, 48 GB, `Inkling-2-Mini-Q4_K_M.gguf`, greedy)
 
-- **Full write-up, interactive diagrams, and timelapse benchmarks:** [Pre-Processed KV Cartridges & Sparse Paging (`eriskii.net/research/inkling-ikv`)](https://eriskii.net/research/inkling-ikv)
-
----
-
-## The Inference Paradigm: Two Independent Levers
-
-Because Inkling 2 Mini has **no RoPE** on its 8 global full-attention layers and uses a **1,024-token sliding window** on the other 40 layers, two orthogonal techniques stack cleanly on top of the base engine:
-
-1. **Pre-processed `.ikv` files ([`inkling-ikv`](https://github.com/Eriskii/inkling-ikv)):** Compile workspace files or document archives into content-hashed, 4 KiB-aligned KV cartridges offline or while the GPU is idle (e.g., during builds or while you read). When an agent reads a whole file — or slices it via `sed`, `head`, `tail`, `cat`, or ranged `read_file` — the harness stitches the pre-computed global KV directly into live context at any offset with zero RoPE re-rotation, cutting file-ingestion latency by **14×–99×**. Works on top of *either* Dense FP16 or Sparse KV.
-2. **Live cache compression + sparse paging (`src/kv256k.rs`):** Compresses live global KV with Walsh-Hadamard rotated quantization (`WHT-KV4` = `3.88×` smaller than FP16, `WHT-K3V2` = `6.10×`), tiers cold pages onto NVMe via `F_NOCACHE` (preventing macOS unified-memory bloat), and runs per-token `WHT-2bit-sketch` Top-K sparse paging (`O(N / P)` scan, `9,216` sharp tokens fixed + background centroids). Keeps 256K RAM around `~1–2 GiB` (`~172 MiB` cold-tiered) and stretches single-laptop context to **1M–10M tokens**. Works on top of *either* raw prefill or `.ikv`.
-
----
-
-## Choosing the Right Mode & Knobs
-
-Not every workload benefits from every lever. Use this guide to pick the right mode for your situation:
-
-### Workload Decision Matrix
-
-| Situation | Recommended Setup | Why |
-|---|---|---|
-| **Short interactive chat or one-shot unseen prompts** (`< 64K` ctx, files read once) | **Dense FP16** (`inkling chat` / `inkling run`) | Fastest raw prefill (`2,200 tok/s`) and fastest short-context decode (`53–63 tok/s`). Sparse paging adds upfront overhead you won't recoup under ~70K tokens. |
-| **Coding agent on a real repository** (`50K–256K` ctx, repeated file reads & `sed` slices) | **Sparse `KV4`-pool + `KV4` `.ikv` + slicing (`M9`)** (`inkling-ikv tui --sparse -c 262144 --pool-bits 4 --kv-bits 4`) | Best overall balance: `4.5×–54×` faster file reads (`24.9 s` vs `112.2 s` TTFT), zero file-attribution blur (`6.0/6` rubric), flat `~29 tok/s` decode past 100K, `~1–2 GiB` KV RAM. |
-| **Multi-file document search / browsing** (`--notools`, large archives `100K–256K`) | **Sparse `KV4`-pool + `KV4` `.ikv` (`M9`)** (`inkling-ikv tui --sparse -c 262016 --pool-bits 4 --kv-bits 4 --notools`) | Ingests `118K` tokens across 20 full documents in `9.35 s` (`25.5×` faster/byte than Sparse raw; `~99×` faster on a 42K-token file) while preserving exact entity/quote recall (`89/100` vs `78/100` for `K3V2`). |
-| **Disk-constrained archive / fast topical gist** (millions of tokens on SSD, exact proper nouns less critical) | **Sparse `KV4`-pool + `K3V2` `.ikv` (`M3`)** (`--pool-bits 4 --kv-bits 3`) | Saves ~35% disk (`5.25` vs `8.25 KiB/tok`) and runs slightly faster, at the cost of softer proper-noun recall across large stitched glossaries. |
-| **Mid-sized session (`< 70K`) with NO `.ikv` cache** (cold one-off codebase) | **Dense FP16 (`--dense --no-ikv`)** | Without `.ikv`, Dense beats Sparse raw prefill (`39.7 s` vs `112.2 s` TTFT; `39.4` vs `31.2 tok/s`). Crossover flips in Sparse's favor past `~70K–100K` (or immediately once `.ikv` is warm). |
-| **Extreme context (`256K` → `1M–10M`) or 16–128 concurrent 256K streams** (48 GB Mac) | **`Kv256kPool` + `F_NOCACHE` disk tiering** (`bench-256k`, `needle-10m`) | Dense FP16 hits `8.16 GiB` per 256K stream (`320 GiB` at 10M); `Kv256kPool` drops 256K to `~172 MiB`/stream (`64` streams in `10.5 GiB` @ `337 tok/s`), `1M` to `3.37 GiB` (`19.8 tok/s`), and `10M` to `5.21 GiB` (`5–8 tok/s`). |
-| **High-throughput parallel batch generation** (evals, rollouts, shared prefix) | **`inkling batch` / `bench-batch`** (`--shared`) | Cascade shared-prefix attention + GPU top-k/top-p sampling with `--max-mem` OOM guard. |
-| **Multi-agent swarm sharing context behind different private prefixes** | **Zero-RoPE paste / TokenDance Master-Mirror** (`src/kv_share.rs`) | Direct KV paste with `0%` recompute already hits `95/96` argmax (`KL 0.0081`); adding `2–5%` sparse diffs hits `96/96` (`KL 0.0049–0.0072`) with `15–28×` less RAM and `1.19–1.28×` faster fused attention. |
-
-### Key Knobs & Pitfalls to Avoid
-
-- **Live sparse pool precision (`--pool-bits`):** Always use **`4` (`WHT-KV4`)** (now the default). Running `K3V2` (`--pool-bits 3`) in the live pool while mounting `.ikv` cartridges double-quantizes 2-bit Values (`16.3×` worse mid-file slice KL: `0.197 → 0.012`).
-- **On-disk `.ikv` precision (`--kv-bits`):**
-  - `--kv-bits 4` (`WHT-KV4`, `8.25 KiB/tok`, `3.88×` vs FP16): **Recommended default** for coding and entity-heavy search. Eliminates cross-file attribution blur for only `+14–34 ms` extra stitch time.
-  - `--kv-bits 3` (`WHT-K3V2`, `5.25 KiB/tok`, `6.10×` vs FP16): Good for cold archival storage or huge corpora where disk space matters more than verbatim proper-noun recall.
-  - `--kv-bits 16` (`FP16`): Exact bit-identical reference/debugging only.
-- **Page size & Top-K:** Keep **64-token pages (`Top-K = 128`, `8,192` sharp far tokens)** through `256K` context (selected automatically). Only switch to `128`-token pages (`Top-K = 64`) above `256K` (`512K–10M`).
-- **Reasoning effort (`--effort`) & sparse paging:** Enable light chain-of-thought (`--effort 0.1` or higher) whenever running sparse paging on multi-hop tasks. Because the `1.6 ms` `WHT-2bit-sketch` scan refreshes on *every* generated token, CoT hops dynamically fetch new pages (`17/25 → 25/25` on our multi-hop eval).
-- **Sampling (`--temp`):** Keep Inkling's native **`--temp 1.0 --top-p 0.95 --top-k 64`** for agent loops. `--greedy` (`--temp 0`) performed worse in coding runs (`+110 s` slower, repeated slice loops, `4.5/6` rubric) — reserve `--greedy` for deterministic logit checks and throughput microbenchmarks.
-- **Seam recomputation (`--seam`):** Leave at **`0`**. Offline cartridges already strip an 8-token throwaway BOS sink prefix (halving stitch KL from `0.029 → 0.015`); read-time seam recomputation (`seam=16`) actually degraded KL (`0.046` vs `0.032`).
-- **Homogenous files under blind stitching:** Real source files and distinct essays stitch cleanly at `seam=0`. Near-identical synthetic logs with no manifest header blur file identity (`2/10` on synthetic RULER logs vs `14/15` on real Rust files) — prepend a short manifest or use raw prefill / `2–5%` check-layer refresh for homogeneous logs.
-- **Memory safety (48 GB unified memory):** `Inkling-2-Mini-Q4_K_M.gguf` takes `~16.3 GiB` resident. Run **one** engine process at a time; `inkling-ikv` shares a single `Engine` cooperatively between foreground decode and background `.shadow-ikv/` packing.
-
----
-
-## Build & Usage
-
-Requires macOS on Apple Silicon with Metal 4 (M5 neural accelerators are used for prefill GEMMs and prefill attention).
-
-```sh
-# 1. Build the core engine (this repo)
-cargo build --release
-
-# 2. Optional: build the companion .ikv cartridge & agent harness (sibling checkout)
-cargo build --release --manifest-path ../inkling-ikv/Cargo.toml
-```
-
-### Core Engine (`./target/release/inkling`)
-
-```sh
-# Interactive dense chat & single-prompt runs
-./target/release/inkling chat                                # multi-turn dense FP16 chat
-./target/release/inkling run -p "Explain NoPE" --effort low
-./target/release/inkling run -f prompt.txt --greedy          # GPU-pipelined greedy decode
-./target/release/inkling bench -f prompt.txt -n 256          # prefill + decode throughput
-
-# High-throughput parallel batch generation
-./target/release/inkling batch -b 32 -p "Write a haiku." --shared
-./target/release/inkling bench-batch -b 1,8,32,64 --shared
-
-# Sparse 256K / 1M–10M context & multi-agent KV-sharing benchmarks
-./target/release/inkling bench-256k -b 64 -c 262144 --kv-bits 4 --topk-pages 64
-./target/release/inkling needle-10m --subtest 1m             # 1M-token needle retrieval (~3.37 GiB)
-./target/release/inkling needle-10m --subtest 10m            # 10M-token needle retrieval (~5.21 GiB)
-./target/release/inkling kv-share-probe -n 32                # Zero-RoPE paste + TokenDance + KVCOMM probe
-./target/release/inkling kv-probe -n 24                      # KV quantization & pruning ablation probe
-
-# Logit parity against llama.cpp (tools/ref_logits.cpp)
-./target/release/inkling check --ref <dump>
-./target/release/inkling check-batch --ref <dump>
-
-# Multi-stream & dual-persona LoRA servers
-./target/release/inkling serve --adapter path/to/adapter.imsa --port 8765
-```
-
-### Pre-Compiled `.ikv` Cartridges & Agent Harness ([`Eriskii/inkling-ikv`](https://github.com/Eriskii/inkling-ikv))
-
-```sh
-IKV=../inkling-ikv/target/release/inkling-ikv
-
-# Recommended coding agent (Sparse KV4-pool + KV4 .ikv + sed slicing + Seatbelt sandbox)
-$IKV tui --dir /path/to/repo --sparse -c 262144 --pool-bits 4 --kv-bits 4 --effort 0.1
-
-# Read-only document search over a large markdown/text archive (--notools = list_files + read_file only)
-$IKV tui --dir /path/to/docs --sparse -c 262016 --pool-bits 4 --kv-bits 4 --notools
-
-# Standalone cartridge workflow (pack once, stitch anywhere)
-$IKV pack -i src/engine.rs -o engine.ikv --kv-bits 4
-$IKV inspect engine.ikv
-$IKV read --ikv engine.ikv,session.ikv -p "How does KV reservation work?"
-
-# 25-task multi-hop eval & GPU roundtrip check
-$IKV check -n 32 -c 8192
-$IKV task-bench --effort 0.1 --with-kv4
-```
-
-Inside `inkling-ikv tui`, use `/shadow` to inspect `.shadow-ikv/` compile status, `/pack-now` to pre-compile queued files, `/mount <path>` to mount a cartridge manually, `/sparse` or `/dense` to toggle live KV backends, and `/tokens` for Dual Token Telemetry.
-
-### Core CLI Options (`inkling`)
-
-| Option | Description |
-|---|---|
-| `-m, --model PATH` | GGUF model path (default: LM Studio's `Inkling-2-Mini-Q4_K_M.gguf`) |
-| `-p, --prompt TEXT` / `-f FILE` | Prompt text or file (`run` / `bench` / `batch`) |
-| `--prompts FILE` | One prompt per line for independent `batch` / `bench-batch` |
-| `-b, --batch N` | Batch size or comma-separated sweep (e.g. `-b 64`, `-b 1,8,32,64`) |
-| `--shared` / `--independent` | Shared-prefix cascade attention vs. independent KV caches (`batch`) |
-| `-n N` | Max generated tokens (default `2048`, `bench` `128`) |
-| `-c, --ctx N` | Max context length (default `16384`; `bench-256k` uses `>= 262144`) |
-| `--effort LEVEL` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `0..0.99` |
-| `--temp` / `--top-p` / `--top-k` / `--seed` | Sampling parameters (defaults: `1.0` / `0.95` / `64`; `--temp 0` or `--greedy` is GPU-pipelined) |
-| `--kv-bits 3\|4` / `--topk-pages N` | `Kv256kPool` quantization & Top-K far-page count (`bench-256k`, `needle-10m`) |
-| `--kv8` / `--kv-disk` | Legacy dense cache modes: 8-bit KV (50% RAM, approx) or bit-exact fp16 SSD streaming |
-| `--max-mem GB` | Hard cap on batch working GPU memory in GiB |
-| `--system TEXT` / `--hide-thinking` / `--raw` | System prompt / hide reasoning / skip chat template |
-
-Environment overrides: `INK_CHUNK=N` (max prefill batch, default `4096`), `INK_NO_HGEMM=1` (disable register-epilogue tensor GEMM), `INK_NO_TENSOR=1` (simdgroup matrices instead of neural accelerators).
-
----
-
-## Benchmarks
-
-All numbers measured on **Apple M5 Pro (48 GB)** with `Inkling-2-Mini-Q4_K_M.gguf`.
-
-### 1. Stock Dense Engine vs. `llama.cpp`
-
-| Workload | LM Studio (`llama.cpp` 2.80.1) | `llama.cpp` master | **erisinky** | Speedup vs LM Studio |
+| | LM Studio runtime (llama.cpp 2.80.1) | llama.cpp master | **inkling** | speedup vs LM Studio |
 |---|---:|---:|---:|---:|
-| Decode, short context (greedy) | 33.1 tok/s | 32.7 tok/s | **63.0 tok/s** | **1.90×** |
-| Decode @ 2.4K context | 31.7 tok/s | — | **58.2 tok/s** | **1.84×** |
-| Prefill, 2,394-token prompt | 381 tok/s | 409 tok/s (`pp2048`) | **2,200 tok/s** | **5.8×** |
+| decode, short context | 33.1 tok/s | 32.7 tok/s | **63.0 tok/s** | **1.90x** |
+| decode @ 2.4K context | 31.7 tok/s | – | **58.2 tok/s** | **1.84x** |
+| prefill, 2394-token prompt | 381 tok/s | 409 tok/s (pp2048) | **2200 tok/s** | **5.8x** |
 
-Sampling (`--temp > 0`) adds ~3% decode overhead. Parity vs `llama.cpp` (`tools/ref_logits.cpp`): `61/61` argmax on decode (worst KL `0.0026`), `25/25` after 2,379-token prefill (worst KL `0.0069`), token-for-token tokenizer parity on 74K tokens.
+LM Studio numbers are from its own bundled `llama-server` (same machine, same file). Sampling mode (`--temp > 0`)
+costs ~3% vs greedy (one CPU round trip per token).
 
-### 2. Real-World Multi-File Coding Agent (`matrix_v2`, 6-Requirement Rust Task)
+**Correctness.** Logits are checked position-by-position against llama.cpp (`tools/ref_logits.cpp` dumps the reference):
+61/61 argmax agreement on the decode path (max logit diff ~0.005, worst KL 0.0026), 25/25 after a batched
+2379-token prefill (worst KL 0.0069; identical results whether the prompt is one chunk or several), 41/41 after a short one
+(worst KL 0.0001). The tokenizer matches `llama-tokenize` token-for-token on 74K tokens of code/markdown.
 
-| Run | Mode | Wall | TTFT Sum (Max) | Decode (`start → end`) | Rubric |
-|---|---|---:|---:|---:|---:|
-| `M2` | Dense 128K control (`--no-ikv`) | 402.3 s | 39.7 s (23.9 s) | **39.4 tok/s** (62.2 → 37.6) | 5.5 / 6 |
-| `M4` | Sparse 128K `KV4`-pool control (`--no-ikv`) | 467.7 s | 112.2 s (53.4 s) | 31.2 tok/s (45.5 → 30.7) | **6.0 / 6** |
-| `M3` | Sparse 128K `KV4`-pool + `K3V2`-`.ikv` + slice | **366.4 s** | 28.7 s (8.4 s) | 31.1 tok/s (45.6 → 30.9) | 5.0 / 6 |
-| `M9` | Sparse 128K `KV4`-pool + **`KV4`-`.ikv`** + slice | 488.1 s | **24.9 s** (4.0 s) | 29.2 tok/s (45.5 → 29.3) | **6.0 / 6** |
-| `M7` | Sparse **256K** (`P64·K128`) + `K3V2`-`.ikv` + slice | 489.5 s | 32.9 s (4.3 s) | 29.1 tok/s (38.8 → 28.8) | 5.5 / 6 |
+## Usage
 
-On the exact same 3-file read (`46.4K` tokens), `.ikv` ingested everything in `1.76 s` vs `94.57 s` raw Sparse prefill (**`54×` faster**).
+```sh
+cargo build --release
+./target/release/inkling chat                       # interactive, multi-turn (KV cache reused across turns)
+./target/release/inkling run -p "Explain RoPE in one paragraph" --effort low
+./target/release/inkling run -f prompt.txt --greedy  # greedy = fully GPU-pipelined, fastest
+./target/release/inkling bench -f prompt.txt -n 256  # prefill + decode throughput
+./target/release/inkling duo -f a.txt -f2 b.txt -n 16 --greedy --out1 a.out --out2 b.out   # two sequences at once
+```
+Options: `--effort none|minimal|low|medium|high|xhigh`, `--temp/--top-p/--top-k/--seed`, `--system`, `-c CTX`,
+`--hide-thinking`, `--raw`, `--kv-disk` (half of the exact K/V cache in memory, the rest streamed from SSD: slower
+generation, bit-identical output), `--kv8` (half-size 8-bit K/V cache, not exact - both in the limits section),
+`-m model.gguf` (default: LM Studio's Inkling-2-Mini Q4_K_M). Requires macOS with Metal 4
+(M5 neural accelerators are used for prefill GEMMs and prefill attention).
 
-### 3. Multi-File Document Search (`--notools`, 47-File Ziz Archive, 243.4K Tokens)
+`--kv-save PATH` / `--kv-load PATH` persist the post-prefill session (K/V cache, conv state, token buffer and last
+logits) so a long prompt is prefilled once and reused: `run ... --kv-save p64.snap`, then `run ... --kv-load p64.snap`
+instead of prefilling. Restore rejects a snapshot from a different model, context length or cache width (and a prompt
+that does not match the saved tokens) rather than silently reusing it; it is exact, i.e. the greedy output is
+byte-identical. The K/V cache dominates the file (a 64K fp16 snapshot is ~2.2 GiB and restores in ~1.1 s on an M1 Pro).
+Not available with `--kv-disk` or `INK_SPEC`, whose extra state is not snapshotted.
 
-| Run | Mode | Files / Data Read | `.ikv` Stitch | TTFT Sum (Max) | Total Read Wait | Wall | Grade |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `M3` | Sparse 256K `KV4`-pool + `K3V2`-`.ikv` | 11 (72.3K tok) | **1.19 s** | **4.71 s** (0.87 s) | **5.90 s** | **143.7 s** | B- (78) |
-| `M9` | Sparse 256K `KV4`-pool + **`KV4`-`.ikv`** | **20 (118.1K tok)** | **1.99 s** | **7.36 s** (1.08 s) | **9.35 s** | 214.2 s | **A- (89)** |
-| `M4` | Sparse 256K `KV4`-pool control (`--no-ikv`) | 9 (264 KiB raw) | — | 128.64 s (90.6 s) | 128.64 s | 278.7 s | A (93) |
-| `M2` | Dense 256K FP16 control (`--no-ikv`) | 19 (355 KiB raw) | — | 84.96 s (40.7 s) | 84.96 s | 338.3 s | A (94) |
+## The model (what had to be implemented)
 
-On the single 42.3K-token glossary, `.ikv` stitched in **`410 ms`** vs `40.7 s` Dense raw (**`~99×` faster**) and `90.6 s` Sparse raw.
+Inkling 2 Mini is not a standard transformer. Per token: 24 physical layers, of which the middle 12 run **3 times**
+(48 layer executions, 48 KV/conv cache slots), and every layer has:
+- **block attention residuals**: layer inputs are a learned softmax mix (over the RMS-normalized outputs of earlier blocks);
+- **no RoPE**: a learned relative-position bias `r·B[d]` (16-dim query-dependent projection, clip-normalized), plus
+  per-head **attention sinks** projected from the input, QK norm *clipping*, log-scaled temperature for long contexts;
+- **causal short convolutions** (width 4) on K, V (input-dependent taps on full-attention layers) and on both residual
+  branch outputs, with recurrent state;
+- sigmoid **output gate** on attention, sliding window (1024) on 5 of every 6 layers;
+- 128-expert top-8 **MoE** with sigmoid routing + selection bias and the **SiTU** activation
+  (`β·tanh(g/β)·σ(g) · λ·tanh(u/λ)`);
+- in loop passes 2 and 3, **low-rank loop controllers** gate the inputs with "messages" mixed from the previous pass.
 
-### 4. Extreme Context & Multi-Stream Scaling
+## How it is fast
 
-- **25-task multi-hop codebase + RULER eval:** Sparse paging + CoT (`effort=0.1`) scored **`25/25 (100%)`** while pruning 88%–91% of far pages on every token.
-- **Multi-stream 256K (`bench-256k`):** `~172 MiB` RAM/stream; **64 concurrent 256K streams** fit in **`10.5 GiB`** at **`337 tok/s`** aggregate; **128 streams** fit in **`11.9 GiB`** (vs `~1 TB` FP16).
-- **1M-token needle (`needle-10m`, `3.37 GiB` RAM vs `32 GiB` FP16):** **`3/3 (100%)` exact verbatim recall** at 10% / 50% / 90% depth (`cent = OFF`) at **`19.7–19.8 tok/s`**.
-- **10M-token needle (`needle-10m`, `5.21 GiB` RAM vs `320 GiB` FP16):** Runs live at **`5.0 tok/s`** (`cent = ON`) / **`7.8–8.1 tok/s`** (`cent = OFF`); `WHT-2bit-sketch` ranked the single needle page **`#1 / 81,918` (top `0.0012%`)** at all three depths (`9.44M`, `5.24M`, `1.05M` tokens back), recovering prefix digits (`CRANE-749`, `RIVER-382`, `DENVER-44`) under 80× tiled distractors.
+Decode is memory-bound: ~3.2 GB of weights per token (top-8 experts x 48 layer executions + a 380 MB lm_head), so the
+floor at the measured ~290 GB/s is ~11 ms/token. The engine runs at ~15.9 ms; llama.cpp at ~30 ms.
 
----
+- **Everything stays on the GPU.** One command buffer per token (~530 dependent dispatches), no CPU round trips: routing/top-k,
+  attention split-combine, norms and argmax run on the GPU; greedy decoding chains tokens GPU-to-GPU with two steps in
+  flight (exact: the in-flight step always consumes a real token, so stopping never corrupts the recurrent state).
+- **Fusion where the model's op soup lived.** llama.cpp builds thousands of tiny graph nodes per token for the mixes,
+  clips, convolutions and controllers. Here: one depth-mix kernel (all states, all queries, optional norm, normalized
+  copies for the controllers), one segmented matvec for q/gate/k/v/rel/sink/conv-taps, one attention kernel that also does
+  the K/V convolution + state update + clipping + norms + relative bias + sinks, matvec epilogues that apply the post
+  convolutions and residuals, MoE kernels with the activation and weighted expert sum fused in.
+- **Bandwidth-tuned quantized matvecs** (Q4_K/Q6_K/Q8_0/Q5_0/bf16): x read straight from cache (no threadgroup staging,
+  no barriers), tuned rows-per-simdgroup: ~285 GB/s in isolation (98% of measured peak). Dense f32 router/controller
+  matrices are stored as bf16 — bit-exact, since they are bf16-representable — halving their traffic.
+- **Barrier-free decode attention**: each simdgroup runs its own online softmax over 8-key blocks (4 lanes per key,
+  shuffle reductions), merged once per threadgroup; adaptive split-K across threadgroups.
+- **GPU page pre-wiring**: a one-time GPU pass over the mmapped weights at load. Without it, the first use of every
+  rarely-used expert page takes a GPU page fault mid-generation (measured: MoE kernel 122-206 GB/s cold vs 283 warm).
+- **Memory sized by need.** Metal commits a buffer in full the first time it is used (and that first use costs ~20 ms per GiB),
+  so every byte of capacity is real memory. Besides the mmapped weights the engine now holds:
+  - *the K/V cache* (fp16, not quantized), sized to the context. The 40 sliding-window layer executions keep exactly their
+    window: a ring of 1024 keys each (160 MiB once the context reaches 1024 tokens; the ring is linear until then, so it grows
+    like everything else). A prefill batch attends through a scratch copy [window history | batch keys] and leaves the last
+    window in the ring. The 8 full-attention executions keep every key: 32 KiB per token. Both buffers grow in small steps
+    (at most 6% headroom, in steps of 64 positions): 24 MiB for a short chat (it was 36 with a 64-position minimum headroom), 240 MiB at 2.4K tokens, ~300 MiB at 4K, ~430 MiB at 8K, 672 MiB at 16K. It was
+    a fixed 832 MiB. Growing in the middle of a pipelined generation is exact (the GPU is drained first).
+  - *the prefill arena* (activations of a batch, ~0.4 MiB per token) only while a prefill runs; it is released when generation
+    starts. It used to be 2.8 GiB allocated at load. One-shot runs allocate and map it while they still know nothing but the
+    prompt length (`Engine::prepare`), so the first-use cost stays out of the prefill; in a chat, a large paste pays it (~2%).
+  Process footprint beyond the weights: ~0.38 GB for a short chat (was 3.6 GB), 1.6 GB at the peak of a 2.4K-token prefill.
+- **Prefill on the M5 neural accelerators** (MetalPerformancePrimitives `matmul2d`, the whole prompt as one batch up to 4096
+  tokens). What made it 2x faster again (1085 -> 2200 tok/s), roughly in order of size:
+  - *One tile shape for every GEMM, one tensor op per simdgroup.* A threadgroup stages a 64-row x 32-k weight tile per k-step
+    (dequantized to fp16, double-buffered) and each of its simdgroups runs its own `matmul2d` on its own 16 tokens, activations
+    streamed as fp16 from device memory, accumulators in registers: ~30 TFLOPs of the ~33 the hardware does with no dequant at
+    all. Simdgroups whose tokens do not exist skip the matmul, so the ragged per-expert token counts of the MoE cost
+    16-token granularity instead of whole padded tiles (routing on the GPU: counting sort + tile lists + indirect dispatch).
+  - *Dispatch order is a cache policy.* Metal sweeps the grid's y axis fastest. Tiles that share activations must be
+    neighbours in y, or every threadgroup re-reads its input from DRAM: with the axes the wrong way round, a GEMM whose
+    activations outgrow the cache drops from 28 to 16 TFLOPs (bound by memory bandwidth, not by the tensor units), which is
+    what had made batches larger than 1024 tokens slower instead of faster.
+  - *Whole-prompt batches.* The MoE is the bulk of the work and its efficiency is tokens-per-expert: 2394 tokens give each
+    expert ~150 instead of ~64 at the old 1024-token chunks.
+  - *Short-latency weight staging.* Every simdgroup of a tile waits for the staging of the next weight tile, so what matters
+    is its dependency chain, not its op count: the Q4_K block header is kept in registers and a k-step is one 16-byte load.
+  - *Tensor results belong in registers.* A `matmul2d` that writes to threadgroup memory is ~2x slower than the same op into
+    register accumulators followed by a store; attention went from 88 to 53 ms per 1024 tokens with that alone. The
+    relative-position bias is one more small tensor op (R.B^T for all distances a tile can see) and a skewed lookup.
+  - *Epilogues in registers.* The accumulator layout is fixed (verified at load), so SiTU x routing weight, the half
+    conversions, the attention gate and the loop controllers' gain/forget apply all happen on the accumulators before
+    anything is written; the mix and controller kernels emit their fp16 outputs directly (no conversion passes).
+  - *The last layer only matters for the last tokens.* Nothing downstream reads it except the final logits and 3 rows of
+    conv state, so its queries, attention, output projection and FFN run for 8 tokens instead of all (K/V still for all).
+  Probabilities are carried in fp16 pre-scaled by e^8 — without that, small probabilities underflow fp16 and the first-token
+  KL vs llama.cpp was 0.04; with it, 0.0001.
 
-## Model Architecture (`inkling2_loop`)
+### Things tried that did not help (kept out of the hot path)
+- **Megakernel-style fusion** (inspired by [mvm](https://github.com/Bobliuuu/mvm)): "last threadgroup finishes the job"
+  (atomic completion counter + device-scope fences; verified coherent on M5 over 20K dispatches) to fold the attention
+  combine, router top-k and controller norms into their producers. Correct, but no measurable gain: on Metal,
+  dependent dispatches in one concurrent encoder cost ~1.5 us; the remaining small-kernel time is genuine serial
+  latency, which fusion cannot remove. (mvm's own README reports the same for decode: 0.97x vs CUDA graphs.)
+- **Cross-phase weight prefetch into the system-level cache** (it is ~24-32 MB and serves 330-370 GB/s when warm):
+  concurrent "touch" kernels steal bandwidth and the barriers wait for them; every variant was slower.
+- **Aligned repack of the Q8_0/Q5_0 expert down-projections** (lossless, on the GPU at load): ~1.5% slower — the
+  odd-sized blocks were never the bottleneck.
 
-`inkling2_loop` executes **24 physical layers** as **48 layer executions** by looping layers 6–17 three times (48 distinct KV and convolution cache slots):
+## Where the limits are (measured)
 
-- **Block attention residuals:** Layer inputs are a learned softmax mixture over RMS-normalized earlier block outputs.
-- **No RoPE:** Learned query-dependent 16-dim relative-position bias (`r·B[d]`, active only within `1,024` tokens, zero beyond), per-head input-projected attention sinks, QK norm clipping, and native `log(pos)` attention temperature scaling.
-- **Causal short convolutions (width 4):** Recurrent state on K/V (input-dependent taps on full-attention layers) and residual branch outputs (`1.83 MiB` FP16 total).
-- **5:1 SWA / full attention:** 40 sliding-window (`1,024`-token) layers + 8 global full-attention layers, with sigmoid output gating.
-- **128-expert top-8 MoE:** Sigmoid routing with selection bias and SiTU activation (`β·tanh(g/β)·σ(g) · λ·tanh(u/λ)`).
-- **Loop controllers:** Low-rank gating in passes 2 and 3 driven by messages mixed from the previous pass.
+- **Decode floor.** ~3.2 GB of weights must be read per token; the M5 Pro reads ~290 GB/s, so exact single-stream
+  decode cannot go below ~11 ms/token (~90 tok/s). We are at ~15.9 ms: ~12.5 ms of weight streaming plus ~3 ms of
+  inherently serial small-kernel latency (depth mixes, controllers, attention at short context).
+- **Speculative decoding** is the only way past that floor, and this MoE makes it expensive: routing is strongly
+  correlated between neighbouring tokens (a 4-token verification pass touches 19.5 experts/layer vs 29 if random), but a
+  4-token pass still costs ~1.85x a single step in bytes. Free prompt-lookup drafts accept too rarely on this model's
+  reasoning text (simulated best case 1.02-1.12x); even perfect drafts cap at ~2.2x. A trained draft model (EAGLE-style)
+  would be needed — not done here.
+- **Prefill.** The GEMMs are 8.9 TFLOP per 1024 tokens (20.8 TFLOP for the 2394-token prompt). The tensor units do
+  ~30 TFLOPs of fp16 with no weight staging at all and one op call per tile (`inkling kpeak`), 33 with the weights in
+  threadgroup memory: so the GEMMs alone cannot take less than ~270 ms per 1024 tokens (~3800 tok/s with everything else
+  free). The engine takes ~455 ms: dense GEMM tiles at 29-30 TFLOPs (at the ceiling), the ragged MoE at 24-26 (one weight
+  staging per expert tile, partially filled last tile), attention ~37 ms, and ~70 ms of memory-bound glue (depth mixes,
+  gathers, expert sum, convolutions). There is no faster exact mode: `relaxed_precision` changes neither speed nor
+  results, fp16 accumulators are slower and 0.1% off (`inkling kmode`).
+  Things that measured well in isolation and lost in the kernel:
+  - *the tensor units reading the quantized weights directly* (fp16 x packed 4-bit / int8 straight from the GGUF: 32 TFLOPs
+    at any tile size, exact). Q4_K scales change every 32 weights per row, so every k-step needs its partial products pulled
+    out of the accumulators and rescaled; that extraction costs more than dequantizing (23 vs 30 TFLOPs);
+  - int8 x int8 (57-61 TOPS raw): needs quantized activations (inexact) and the same per-block rescale;
+  - wider tiles (256+ tokens per staging), larger k-steps, static extents, spreading the dequantization over more
+    threads, pre-touching weight rows, reading MoE inputs through the routing permutation instead of a gathered copy.
+- **K/V cache.** The payload cannot shrink without changing its numbers: the cached fp16 keys and values carry 13.7 bits of
+  entropy per 16-bit value (mantissas are uniform noise, there are no zeros; xz saves 10%; `inkling kvdump` writes the payload
+  out). The floor for this model is min(context, 1024) x 160 KiB + context x 32 KiB, and the cache is now within 6% of it.
+  A buffer cannot be left partly unbacked either: Metal makes a no-copy buffer over untouched anonymous memory resident
+  in full the first time the GPU uses it (`inkling lazytest`: 1 GiB resident after a one-word write), and the process
+  footprint does not count those pages, so footprint numbers for such a buffer would look smaller than the memory used.
+  Nothing exact gets near half of that: split into bytes, the low byte of every cached value (8 mantissa bits, exactly half
+  the cache) does not compress at all (xz: 100.0%), nor do the 2 mantissa bits above it, so 10 of every 16 bits are
+  irreducible and any exact store is above 62.5%; sign and exponent bring the practical floor to 85%. Every key dimension is
+  read by a query head (`inkling qclip`: no zero query scales), so no dimension can be left out. Also measured and ruled out: the three loop passes' K/V differ by 50-106% (no sharing);
+  K and V are full rank (a rank-64 subspace loses 5-20% of the energy); the full-attention layers really use their history
+  (bounding it to the last 2048 / 1024 / 512 keys leaves 22 / 18 / 17 of 25 next-token choices intact); attention there is
+  diffuse (`inkling kvscreen`: 69% of all keys score within 12 logits of the best one, 96% within 17), so no exact scheme can
+  skip keys either.
+- **Dropping keys instead of bits (measured, not in the engine yet).** `inkling kvprune -f prompt.txt` prefills a prompt,
+  decodes with the whole cache, then decodes the same tokens again with only a share of the full-attention layers' far keys
+  (older than one window; they carry no position information, so they are an unordered set): the ones that received the
+  most attention from a sample of the prompt's own queries. At 14.5K tokens, keeping half of them takes the cache from 614 to
+  404 MiB with KL 0.003 mean / 0.016 worst and 64/64 next-token choices unchanged; a quarter takes it to 298 MiB (KL 0.009 /
+  0.071, 63/64). On a 16.2K-token source file half costs 3-4 of 64 next-token choices (KL 0.002 / 0.03). Decode gets 3-8%
+  faster (fewer keys). Random eviction is 10x worse, scores from distant queries matter most, and nothing is saved below
+  ~1K tokens, where every key is inside the window.
+- **`--kv-disk` halves the cache's memory without touching a number, and pays for it in generation speed.** Since the
+  values cannot be made smaller, half of them are moved out of memory: while generating, each of the 48 cache slots keeps
+  only its newest keys in a ring, and every older key a layer still attends to lives in an unlinked temporary file (4 KiB
+  per position and slot, uncached I/O) and is read back for every token into a small staging buffer, two halves in turn so
+  the GPU works on one while the next reads land in the other. Memory = hot rings + staging <= half of the in-memory cache
+  at every context from 512 tokens up (process footprint while generating at 15K tokens: 952 -> 622 MB). The attention
+  keeps the split boundaries of the in-memory path (the file runs one split ahead of the ring so a boundary always lies
+  where both have the keys), so every partial sum covers the same keys in the same order: logits are bit-identical
+  (`inkling check` prints a hash of all logit bits), and greedy, sampled and multi-turn outputs are byte-identical to the
+  in-memory engine. The cost is the SSD: half the cache is read per token at 7-9 GiB/s.
 
----
+  | context | in memory | `--kv-disk` memory | decode in memory | decode `--kv-disk` |
+  |---|---|---|---|---|
+  | 2.5K tokens | 246 MiB | 118 MiB | 58.7 tok/s | 36.3 tok/s |
+  | 5.5K tokens | 336 MiB | 164 MiB | 57.4 tok/s | 30.8 tok/s |
+  | 15K tokens | 642 MiB | 314 MiB | 53.2 tok/s | 17.8 tok/s |
 
-## Repository Layout
+  Not covered: a prefill brings the whole cache back into memory for its duration (it sits next to the 1-1.6 GB prefill
+  scratch then) and prefill speed is unchanged; every generated token writes its 192 KiB of K/V to the SSD once.
+- **`--kv8`, the half-size cache, is a quantized cache.** It stores one signed byte per value and a per-vector scale that takes
+  no space (its 8 bits ride in the lowest bits of the vector's first 8 bytes), so it is exactly half at every context length
+  (120 instead of 240 MiB at 2.4K tokens, 336 instead of 672 MiB at 16K) at unchanged speed (the tensor units take int8
+  operands natively). It is off by default because it is not the model's numbers any more. Against the llama.cpp reference
+  logits: KL 0.0013 mean / 0.012 worst after a short prompt (fp16: 0.00001 / 0.00014), 0.0030 / 0.023 after a 2.4K-token
+  prompt (fp16: 0.0008 / 0.0069); all 66 checked next-token choices agree; a greedy generation departs from the fp16 one
+  after about 20 tokens and stays coherent. This model reacts to cache precision more than the usual 8-bit-cache experience
+  suggests: the same check run token by token flips one prediction inside the prompt (KL 2.9), and in simulation
+  (`INK_KVQ=kbits,vbits inkling check`, which rounds the fp16 cache in place) even 12 bits per value flip two of 61.
+- Two sequences can be decoded together (`inkling duo`): one model, one weight read per dense projection, two-row
+  decode attention (`k_attn_q1_2`), and per-sequence K/V, conv state and routing. The MoE is the union-expert path by
+  default: the union list is built once per layer, and the dual-row gate/up kernel reads each shared expert's weights
+  once for both rows with vectorized float4 activation loads (same f32 summation order). Measured in one session:
+  **29.2 vs 26.6 t/s at 1k** and **29.4 vs 26.4 at 2x32k** for the same prompt, byte-identical streams. The duo benchmark
+  uses the same prompt twice, so its rows share all 8 experts; with unrelated prompts the shared count is ~1 and the paths
+  are within noise (25.8 vs 26.0 t/s at 1k). `INK_DUO_PER_ROW=1` selects the old per-row MoE.
+  `INK_DUO_ATTN1=1` selects the old per-row attention; two-row attention is exact and neutral
+  at 1k/32k. Measured: 5.6k 25.2 t/s aggregate, 2 x 32k 28.3 t/s, byte-identical streams. The exact fp16 cache caps it
+  at 2 x 32k on 16 GB: 2 x 64k/48k needs more cache than fits and the GPU fails the command buffer with
+  `Insufficient Memory`.
 
-```text
-src/main.rs             CLI entry point (chat, run, bench, batch, bench-256k, needle-10m, kv-share-probe, serve, check)
-src/lib.rs              Library exports consumed by companion crates (e.g. ../inkling-ikv)
-src/engine.rs           Weight binding, demand-sized GPU memory layout, fused decode & prefill schedules
-src/session.rs          Single-stream context management, chunked prefill, pipelined decode, output rendering
-src/kv256k.rs           Kv256kPool: WHT-KV4/K3V2 quantization, F_NOCACHE disk tiering, WHT-2bit-sketch Top-K paging, 1M/10M needle harness
-src/kv_share.rs         Zero-RoPE verbatim KV paste, TokenDance Master-Mirror sparse diffs, KVCOMM anchor probes
-src/kv_probe.rs         KV quantization, DC centering, and pruning diagnostic probes
-src/batch.rs            Paged multi-sequence batch engine with shared-prefix cascade attention & GPU sampler
-src/offload.rs          Experimental disk-backed MoE expert offloader
-src/multistream.rs      7-channel Multi-Stream inference (.imsa adapters)
-src/persona.rs          Dual-Persona LoRA serving
-src/webui.rs            Interactive WebUI server
-src/kernels.metal       Fused single-stream decode Metal kernels
-src/prefill.metal       Batched prefill and M5 Metal 4 neural-accelerator matmul2d kernels
-src/batch.metal         Batched paged-KV decode kernels
-src/batch_opt.metal     Optimized B=1/batched Kv256kPool WHT quantize, sketch-scan, and sparse-attention kernels
-src/kv_share.metal      Fused TokenDance Master-Mirror + sparse-diff attention kernels
-src/bench_kernels.metal Matvec & GEMM micro-benchmark kernels
-src/metal.rs            Minimal objc2-metal compute wrapper
-src/gguf.rs             Zero-copy mmapped GGUF reader
-src/tokenizer.rs        Byte-level BPE and GPT-4o pre-tokenizer
-src/sampler.rs          CPU sampler (softcap, top-k, temperature, top-p)
-tools/ref_logits.cpp    llama.cpp reference-logit dumper for parity verification
+## Layout
+
+```
+src/main.rs           CLI (chat / run / duo / bench / check + dev tools: prof, prof_pf, kbench, kmoe, bw, debug)
+src/session.rs        context management, chunked prefill, pipelined greedy decode, sampling, output rendering
+src/engine.rs         weight binding, GPU memory layout, per-token decode schedule and batched prefill schedule
+src/kernels.metal     decode kernels
+src/prefill.metal     batched / tensor-core prefill kernels
+src/bench_kernels.metal  matvec variants for micro-benchmarks
+src/tokenizer.rs      byte-level BPE + hand-written GPT-4o pre-tokenizer
+src/gguf.rs           zero-copy GGUF reader
+tools/ref_logits.cpp  llama.cpp reference-logit dumper (validation oracle)
 ```
 
----
-
-## License
-
-Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — Copyright (C) 2026 Eris. See [LICENSE](LICENSE) for the full text.
-
-This license covers the engine source code only; Inkling 2 Mini model weights are not included in this repository and remain under their own terms.
+`inkling prof -n POS` / `inkling prof_pf -f prompt.txt` attribute GPU time per kernel class (skip-mask method);
+`inkling kmoepf -f prompt.txt` times the MoE GEMMs alone on the prompt's real routing, `inkling ksg` the tile kernel vs
+threadgroup size and fill, `inkling kpeak` / `kmode` the tensor units' ceiling and precision modes, `inkling kvdump` dumps the K/V payload, `inkling kvscreen` measures how
+concentrated full attention is over its keys, `INK_KVQ=kbits,vbits inkling check` simulates a coarser cache; `INK_TIER_MIN=n` / `INK_TIER_HOT=n` make `--kv-disk` start at a smaller context / with tiny rings for tests. `INK_CHUNK=N` caps the prefill batch (default 4096 tokens). `INK_PASS3_LAYERS` picks the loop layers that run the third pass
+(`all` by default, `none`, a comma list of physical layer ids 6..17 and/or a `0x` hex mask, e.g. `6,7,8` / `0x00ff00`); a
+skipped layer passes its input through, so the token stream is no longer the model's. If the tensor ops' accumulator layout is not the one the register epilogues expect, the engine
+falls back to a slower tensor path (`INK_NO_HGEMM=1` forces it); `INK_NO_TENSOR=1` uses simdgroup matrices instead of the
+neural accelerators.

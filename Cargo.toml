@@ -3,7 +3,9 @@ name = "inkling"
 version = "0.1.0"
 edition = "2021"
 description = "Hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini (inkling2_loop)"
-license = "GPL-3.0-or-later"
+
+[features]
+legacy = []
 
 [dependencies]
 objc2 = "0.6"

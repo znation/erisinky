@@ -69,7 +69,7 @@ impl Tensor {
 }
 
 pub struct Gguf {
-    pub(crate) file: File,
+    _file: File,
     pub map: *mut u8,
     pub map_len: usize,
     pub file_len: usize,
@@ -164,14 +164,14 @@ impl Gguf {
             assert!(t.file_off + t.nbytes <= file_len as u64, "tensor {} out of bounds", t.name);
             tensors.insert(t.name.clone(), t);
         }
-        Ok(Gguf { file, map, map_len, file_len, kv, tensors })
+        Ok(Gguf { _file: file, map, map_len, file_len, kv, tensors })
     }
 
     /// map a page-aligned region of the same file again (a second Metal no-copy buffer)
     pub fn map_at(&self, off: usize, len: usize) -> *mut u8 {
         assert!(off % 16384 == 0, "map_at offset must be page aligned");
         let map = unsafe {
-            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, self.file.as_raw_fd(), off as libc::off_t)
+            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, self._file.as_raw_fd(), off as libc::off_t)
         };
         if map == libc::MAP_FAILED { panic!("second mmap failed: {}", std::io::Error::last_os_error()); }
         map as *mut u8
