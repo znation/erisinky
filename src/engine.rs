@@ -782,6 +782,11 @@ impl Engine {
     pub fn batch_bytes(&self, t: usize) -> usize {
         BArena::new(self.ar.total, t.div_ceil(64) * 64, self.hgemm, self.kvb).end as usize * 4
     }
+    /// Bytes one prompt checkpoint (conv state + sliding-window ring) holds on the CPU for one sequence.
+    pub fn checkpoint_bytes(&self) -> usize {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        self.cs.length() / self.nseq + n_swa * 2 * NKV * EXT * HD * self.kvb
+    }
     /// Allocate everything a prefill of `t` tokens ending at context length `n` needs and let the GPU map it now.
     /// The first use of a new buffer costs ~20 ms per GiB; a caller that knows its prompt before it starts the clock
     /// (one-shot runs: while the model loads) pays that here instead of inside the prefill.
