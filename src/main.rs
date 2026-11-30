@@ -713,6 +713,79 @@ fn routes(o: &Opts) {
     std::fs::write(&o.reference, out).unwrap();
 }
 
+/// dev: expert-union size for the four tokens a T=4 verifier would process
+fn unioncheck(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    let tk = Tokenizer::load(&eng.g);
+    let fx: serde_json::Value = serde_json::from_slice(&std::fs::read(&o.reference).expect("read fixture")).expect("fixture JSON");
+    let max_turns: usize = std::env::var("INK_UNION_TURNS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let sessions = fx.get("sessions").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    let mut unions: Vec<f64> = Vec::new();
+    let mut blocks = 0usize; let mut turns = 0usize;
+    for sess in &sessions {
+        if turns >= max_turns { break; }
+        let reqs = sess.get("requests").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+        for k in 0..reqs.len().saturating_sub(1) {
+            if turns >= max_turns { break; }
+            let prev = reqs[k].get("messages").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+            let next = reqs[k + 1].get("messages").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+            if next.len() <= prev.len() { continue; }
+            let Some(asst) = next[prev.len()..].iter().find(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant")).cloned() else { continue };
+            let mut with = prev.clone(); with.push(asst);
+            let ptext = match server::render(&serde_json::json!({"messages": prev.clone()}), None) { Ok(s) => s, Err(_) => continue };
+            let ftext = match server::render(&serde_json::json!({"messages": with}), None) { Ok(s) => s, Err(_) => continue };
+            let mut pt = tk.encode(&ptext, true);
+            let ft = tk.encode(&ftext, true);
+            let common = pt.iter().zip(&ft).take_while(|(a, b)| a == b).count();
+            if common + 4 >= ft.len() || ft.len() + 8 >= o.ctx { continue; }
+            let out = &ft[common..];
+            let limit: usize = std::env::var("INK_UNION_PROMPT_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(o.ctx - 16);
+            if pt.len() > limit { pt.drain(..pt.len() - limit); }
+            turns += 1;
+            eprintln!("[union] turn {turns}: prompt {} out {}", pt.len(), out.len());
+            let mut sess = Session::new(&eng, &tk);
+            let _ = sess.prefill(&pt);
+            let mut routes: Vec<Vec<[u8; engine::TOPK]>> = Vec::with_capacity(out.len());
+            for &tok in out {
+                let pos = sess.n_past;
+                eng.gen_reserve(pos);
+                eng.set_tokens(pos, &[tok]);
+                let cb = eng.gpu.cmd();
+                eng.encode_step(&cb, pos, false, false);
+                cb.commit(); cb.waitUntilCompleted();
+                sess.n_past += 1;
+                routes.push(eng.routes());
+            }
+            eprintln!("[union]   routed {} output tokens", routes.len());
+            let mut hist = pt.clone(); hist.extend_from_slice(out);
+            let mut cur = pt.len();
+            while cur < hist.len() {
+                let draft = session::ngram_draft(&hist[..cur], 3);
+                if draft.is_empty() { cur += 1; continue; }
+                let n = 4.min(hist.len() - cur);
+                if n >= 3 {
+                    let mut sum = 0usize;
+                    for l in 0..48 {
+                        let mut seen = [false; 128];
+                        for r in 0..n { for &e in &routes[cur - pt.len() + r][l] { seen[e as usize] = true; } }
+                        sum += seen.iter().filter(|&&x| x).count();
+                    }
+                    unions.push(sum as f64 / 48.0);
+                    blocks += 1;
+                }
+                let mut q = 0usize;
+                while q < draft.len() && cur + q < hist.len() && hist[cur + q] == draft[q] { q += 1; }
+                if cur + q >= hist.len() { break; }
+                cur += q + 1;
+            }
+        }
+    }
+    unions.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let pct = |q: f64| if unions.is_empty() { 0.0 } else { unions[((unions.len() - 1) as f64 * q).round() as usize] };
+    println!("turns={turns} blocks={blocks} four-token expert union per layer (single decode = 8): mean={:.2} p10={:.2} p50={:.2} p90={:.2}", 
+             unions.iter().sum::<f64>() / unions.len().max(1) as f64, pct(0.1), pct(0.5), pct(0.9));
+}
+
 /// dev: n-gram acceptance over the recorded tumwater fixture
 fn draftcheck(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
@@ -817,6 +890,7 @@ fn main() {
         "routes" => routes(&o),
         "vcost" => vcost(&o),
         "draftcheck" => draftcheck(&o),
+        "unioncheck" => unioncheck(&o),
         "prof_pf" => prof_pf(&o),
         "kmoe" => {
             let eng = Engine::load(&o.model, 4096);
