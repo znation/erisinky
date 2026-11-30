@@ -402,7 +402,7 @@ fn finish(lane: &mut Lane, li: usize, ctx: usize) {
 }
 
 fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize, String>>) {
-    let eng = Engine::load_seq(&o.model, o.ctx, false, 4);
+    let eng = Engine::load_seq(&o.model, o.ctx, crate::engine::KV8.load(std::sync::atomic::Ordering::Relaxed), 4);
     if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); }
     let tk = Tokenizer::load(&eng.g);
     let dummy = tk.eos;

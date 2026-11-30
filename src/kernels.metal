@@ -1006,9 +1006,11 @@ kernel void k_attn_q1(device const uchar * PB [[buffer(1)]], device float * A [[
         const float ks = kv_vscale(krow);
         device const packed_char4 * kr = (device const packed_char4 *) krow;
         for (int c = 0; c < HD / 4; c++) {
-            const float4 kf = float4(char4(kr[c])) * ks;
+            const float4 kf = float4(char4(kr[c]));
             for (int h = 0; h < 3; h++) acc[h] += dot(float4(((threadgroup const half4 *) qs[h])[c]), kf);
         }
+        // one scale multiply per head instead of one per 4-value block
+        for (int h = 0; h < 3; h++) acc[h] *= ks;
 #else
         device const half4 * kr = (device const half4 *) (KV + a.k_base + (g * a.cap + idx) * HD);
         for (int c = 0; c < HD / 4; c++) {
@@ -1031,14 +1033,19 @@ kernel void k_attn_q1(device const uchar * PB [[buffer(1)]], device float * A [[
             l[h] = l[h] * alpha + simd_sum(pr[h]);
             o[h] *= alpha;
         }
+#ifdef KV8
+        // the stored value vector's scale goes into its key's probability, so it is read once per key instead of by every
+        // lane for every key of the block
+        const float vsc = kv_vscale(KV + a.v_base + (g * a.cap + idx) * HD);
+        for (int h = 0; h < 3; h++) pr[h] *= vsc;
+#endif
         for (uint q = 0; q < 32; q++) {
             const uint jq = jb + q;
             if (jq >= j1) break;
             const uint pq = a.first_pos + jq;
             const uint iq = a.ring ? (pq % a.cap) : (uint) ((int) pq - a.kpos0);
 #ifdef KV8
-            device const kv_t * vrow = KV + a.v_base + (g * a.cap + iq) * HD;
-            const float4 vf = float4(char4(*(device const packed_char4 *) (vrow + lane * 4))) * kv_vscale(vrow);
+            const float4 vf = float4(char4(*(device const packed_char4 *) (KV + a.v_base + (g * a.cap + iq) * HD + lane * 4)));
 #else
             const float4 vf = float4(*(device const half4 *) (KV + a.v_base + (g * a.cap + iq) * HD + lane * 4));
 #endif
@@ -1097,9 +1104,11 @@ kernel void k_attn_q1_2(device const uchar * PB [[buffer(1)]], device float * A 
         const float ks = kv_vscale(krow);
         device const packed_char4 * kr = (device const packed_char4 *) krow;
         for (int c = 0; c < HD / 4; c++) {
-            const float4 kf = float4(char4(kr[c])) * ks;
+            const float4 kf = float4(char4(kr[c]));
             for (int h = 0; h < 3; h++) acc[h] += dot(float4(((threadgroup const half4 *) qs[h])[c]), kf);
         }
+        // one scale multiply per head instead of one per 4-value block
+        for (int h = 0; h < 3; h++) acc[h] *= ks;
 #else
         device const half4 * kr = (device const half4 *) (KV + a.k_base + (g * a.cap + idx) * HD);
         for (int c = 0; c < HD / 4; c++) {
@@ -1122,14 +1131,19 @@ kernel void k_attn_q1_2(device const uchar * PB [[buffer(1)]], device float * A 
             l[h] = l[h] * alpha + simd_sum(pr[h]);
             o[h] *= alpha;
         }
+#ifdef KV8
+        // the stored value vector's scale goes into its key's probability, so it is read once per key instead of by every
+        // lane for every key of the block
+        const float vsc = kv_vscale(KV + a.v_base + (g * a.cap + idx) * HD);
+        for (int h = 0; h < 3; h++) pr[h] *= vsc;
+#endif
         for (uint q = 0; q < 32; q++) {
             const uint jq = jb + q;
             if (jq >= j1) break;
             const uint pq = a.first_pos + jq;
             const uint iq = a.ring ? (pq % a.cap) : (uint) ((int) pq - a.kpos0);
 #ifdef KV8
-            device const kv_t * vrow = KV + a.v_base + (g * a.cap + iq) * HD;
-            const float4 vf = float4(char4(*(device const packed_char4 *) (vrow + lane * 4))) * kv_vscale(vrow);
+            const float4 vf = float4(char4(*(device const packed_char4 *) (KV + a.v_base + (g * a.cap + iq) * HD + lane * 4)));
 #else
             const float4 vf = float4(*(device const half4 *) (KV + a.v_base + (g * a.cap + iq) * HD + lane * 4));
 #endif
