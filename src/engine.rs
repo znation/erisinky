@@ -683,6 +683,18 @@ impl Engine {
         }
     }
 
+    /// Copy this lane's recurrent conv state — the part a K/V rewind alone cannot restore (the 3-tap filter is
+    /// causal and has no per-row history). Used by speculative decoding to discard the state of rejected drafts.
+    pub fn save_cs(&self) -> Vec<u8> {
+        let l = self.lane.get();
+        unsafe { std::slice::from_raw_parts((self.cs.contents().as_ptr() as *const u8).add(l * Self::CS_LANE), Self::CS_LANE) }.to_vec()
+    }
+    /// Put a `save_cs` copy back.
+    pub fn load_cs(&self, v: &[u8]) {
+        assert_eq!(v.len(), Self::CS_LANE);
+        let l = self.lane.get();
+        unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), (self.cs.contents().as_ptr() as *mut u8).add(l * Self::CS_LANE), Self::CS_LANE); }
+    }
     /// positions the K/V cache can hold right now
     pub fn kv_capacity(&self) -> usize { if self.swa_cap.get() >= EXT { self.full_cap.get() } else { self.swa_cap.get().min(self.full_cap.get()) } }
     /// first position a generation loop must call `gen_reserve` for (with an idle GPU) before it may run that step
@@ -2447,7 +2459,7 @@ impl Engine {
                 if pass == 2 && ip == LOOP_START + 5 { self.tap(&e, b.vec(cur), 2, t, es); }
                 cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0);
             }
-            bank = (blocks[prelude_blocks.len() + 1], cur);
+            if blocks.len() > prelude_blocks.len() + 1 { bank = (blocks[prelude_blocks.len() + 1], cur); }
         }
         for ip in LOOP_END..N_PHYS { if self.done.get() >= self.stop.get() { break; } cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
         if verify {
@@ -2475,7 +2487,9 @@ impl Engine {
             self.mv(&e, C_LMHEAD, &segs);
             let nparts = 128u32;
             for i in 0..t {
-                let am = ArgmaxArgs { logits_off: i as u32 * vp, n: self.n_vocab as u32, part_off: self.ar.amax, nparts, out_index: (p0 + i + 1) as u32, pad: [0; 3] };
+                // argmax scratch MUST live past the t logits rows AND the t hidden rows in vlog: the arena's amax
+                // offset has no meaning in vlog and would overwrite a logits row (corrupting that row's argmax).
+                let am = ArgmaxArgs { logits_off: i as u32 * vp, n: self.n_vocab as u32, part_off: hbase + (t as u32) * es, nparts, out_index: (p0 + i + 1) as u32, pad: [0; 3] };
                 self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
                 self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
             }

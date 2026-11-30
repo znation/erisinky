@@ -279,12 +279,19 @@ fn spec(o: &Opts) {
     println!("---");
     println!("{}", String::from_utf8_lossy(&text_out));
     if std::env::var("INK_CHECK").is_ok() || o.reference == "spec" {
-        // correctness: the same greedy run without the drafter must emit the same tokens
-        let mut sampler = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
-        let mut sess = Session::new(&eng, &tk);
+        // correctness: the same greedy run without the drafter must emit the same tokens.
+        // use a FRESH engine so the spec run's leftover batch/taps state cannot pollute the baseline.
+        let eng2 = Engine::load(&o.model, o.ctx);
+        let tk2 = Tokenizer::load(&eng2.g);
+        let mut sampler = Sampler::new(0.0, 1, 1.0, eng2.softcap, 0);
+        let mut sess = Session::new(&eng2, &tk2);
         let first = sess.prefill(&toks);
         let mut refs = Vec::new();
         sess.generate(first, n, &mut sampler, |t| { refs.push(t); true });
+        if std::env::var("INK_SPEC_TOKS").is_ok() {
+            eprintln!("[spec-out] {}", out.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" "));
+            eprintln!("[base-out] {}", refs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" "));
+        }
         let agree = out.iter().zip(&refs).filter(|(a, b)| a == b).count();
         let total = out.len().min(refs.len());
         println!("greedy check: {agree}/{total} tokens identical ({} spec vs {} baseline)", out.len(), refs.len());
@@ -522,10 +529,11 @@ fn vdiag(o: &Opts) {
         let (ed, _td0, toks_ref) = mk("a");
         let lenb = toks_ref.len();
         let (ebs, _tb0, _) = mk("a");
-        *ebs.vlog.borrow_mut() = Some(ebs.gpu.buffer((8 * VPAD + 8 * DE) * 4));
+        *ebs.vlog.borrow_mut() = Some(ebs.gpu.buffer((8 * VPAD + 8 * DE + 512) * 4));
         use std::io::Write;
         let mut out = std::io::BufWriter::new(std::io::stderr());
-        for k in 1..=48usize {
+        let ks: Vec<usize> = std::env::var("INK_KS").ok().map(|v| v.split(',').filter_map(|s| s.parse().ok()).collect()).unwrap_or_else(|| (1..=48).collect());
+        for k in ks {
             // decode side (full prefill, stopped step)
             ed.stop.set(usize::MAX);
             let cb = ed.gpu.cmd();
@@ -778,7 +786,7 @@ fn vdiag(o: &Opts) {
     }
     // batched verify on a same-state engine: batch [last, g0..g7] at positions len-1..len+7
     let (eb, _tkb, _) = mk("b");
-    *eb.vlog.borrow_mut() = Some(eb.gpu.buffer((8 * VPAD + 8 * DE) * 4));
+    *eb.vlog.borrow_mut() = Some(eb.gpu.buffer((8 * VPAD + 8 * DE + 512) * 4));
     let mut batch = vec![if z0 { toks_ref[0] } else { toks[len - 1] }];
     let bpos = P(0);
     if std::env::var("INK_LEAKTEST").is_ok() {
@@ -797,7 +805,7 @@ fn vdiag(o: &Opts) {
     cb.commit(); cb.waitUntilCompleted();
     // single-row verify comparison: 8 separate t=1 verify calls (each row is the LAST -> exact path)
     let (ec, _tkc, _) = mk("c");
-    *ec.vlog.borrow_mut() = Some(ec.gpu.buffer((8 * VPAD + 8 * DE) * 4));
+    *ec.vlog.borrow_mut() = Some(ec.gpu.buffer((8 * VPAD + 8 * DE + 512) * 4));
     let mut one = vec![0u32; 8];
     for i in 0..8 {
         let pp = P(i);
@@ -963,10 +971,189 @@ fn vcost(o: &Opts) {
     }
 }
 
+/// Clean full-chain comparison: decode a single token at position L-1 vs the batched verify row 0 at the same
+/// position, each on its OWN fresh engine (no stop tricks, no shared state). Compares the normed final hidden
+/// (decode ar.fout vs verify vlog row 0) and the emitted argmax.
+fn vrow(o: &Opts) {
+    use inkling::draft::{DE, VPAD};
+    const E: usize = 2304;
+    let load = || {
+        let eng = Engine::load(&o.model, o.ctx);
+        eng.reserve(o.ctx, false);
+        eng.ensure_batch(eng.chunk);
+        let tk = Tokenizer::load(&eng.g);
+        let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+        let toks = tk.encode(&text, true);
+        (eng, tk, toks)
+    };
+    let prefill_prefix = |eng: &Engine, toks: &[u32]| {
+        eng.set_tokens(0, toks);
+        let mut p0 = 0usize;
+        while p0 < toks.len() {
+            let csz = std::env::var("INK_PCHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(eng.chunk);
+            let t = (toks.len() - p0).min(csz);
+            let cb = eng.gpu.cmd();
+            eng.encode_prefill(&cb, p0, t, false, false);
+            cb.commit(); cb.waitUntilCompleted();
+            p0 += t;
+        }
+    };
+    let (ed, _t1, toks) = load();
+    let lenb = toks.len();
+    assert!(lenb >= 2, "need at least 2 tokens");
+    let pos = lenb - 1;
+    // ---- decode side
+    let sim = std::env::var("INK_SPECSIM").is_ok();
+    let envon = |k: &str| sim || std::env::var(k).is_ok();
+    if envon("INK_PREPARE") { ed.prepare(lenb, lenb); }
+    if envon("INK_TAPS") { *ed.taps.borrow_mut() = Some(ed.gpu.buffer(4 * 64 * DE * 4)); ed.taps_rows.set(64); }
+    let tailoff = envon("INK_TAILOFF");
+    if tailoff { ed.tail.set(false); }
+    let prefall = envon("INK_PREFALL");
+    if prefall { prefill_prefix(&ed, &toks[..=pos]); } else { prefill_prefix(&ed, &toks[..pos]); }
+    if tailoff { ed.tail.set(true); }
+    ed.set_tokens(pos, &[toks[pos]]);
+    ed.gen_reserve(pos);
+    ed.step(pos, true, true).waitUntilCompleted();
+    let d_am = ed.token_at(pos + 1);
+    let dh = unsafe { std::slice::from_raw_parts(ed.arena_ptr().add(ed.ar.fout as usize), E) }.to_vec();
+    // ---- verify side (fresh engine)
+    let (eb, _t2, _) = load();
+    *eb.vlog.borrow_mut() = Some(eb.gpu.buffer((8 * VPAD + 8 * DE + 512) * 4));
+    prefill_prefix(&eb, &toks[..pos]);
+    let mut b = vec![toks[pos]];
+    b.extend_from_slice(&[777u32; 7]);
+    eb.set_tokens(pos, &b);
+    eb.reserve(pos + 9, true);
+    eb.ensure_batch(8);
+    let cb = eb.gpu.cmd();
+    eb.encode_prefill_verify(&cb, pos, 8);
+    cb.commit(); cb.waitUntilCompleted();
+    let v_am = eb.token_at(pos + 1);
+    let vlog = eb.vlog.borrow().clone().unwrap();
+    let vp = VPAD;
+    let vh = unsafe { std::slice::from_raw_parts((vlog.contents().as_ptr() as *const f32).add(8 * vp), E) };
+    let (mut ss, mut mx) = (0.0f32, 0.0f32);
+    for i in 0..E { let d = dh[i] - vh[i]; ss += d * d; if d.abs() > mx { mx = d.abs(); } }
+    let rmse = (ss / E as f32).sqrt();
+    eprintln!("[vrow] L={lenb} pos={pos} hidden rmse={rmse:.6} max={mx:.6} d0..3={:.4} {:.4} {:.4} {:.4} v0..3={:.4} {:.4} {:.4} {:.4}",
+              dh[0], dh[1], dh[2], dh[3], vh[0], vh[1], vh[2], vh[3]);
+    eprintln!("[vrow] decode argmax={d_am} verify argmax={v_am} {}", if d_am == v_am { "OK" } else { "XX" });
+}
+
+/// Per-row batch-vs-decode argmax over D KNOWN prompt tokens: prefill 0..pos-1, then (a) D sequential decode
+/// steps, (b) one verify batch of the same D tokens. Row i's argmax must match. Isolates later-row batch bugs.
+fn vrows(o: &Opts) {
+    use inkling::draft::{DE, VPAD};
+    const E: usize = 2304;
+    let D: usize = std::env::var("INK_D").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let load = || {
+        let eng = Engine::load(&o.model, o.ctx);
+        eng.reserve(o.ctx, false);
+        eng.ensure_batch(eng.chunk);
+        let tk = Tokenizer::load(&eng.g);
+        let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+        let toks = tk.encode(&text, true);
+        (eng, tk, toks)
+    };
+    let prefill = |eng: &Engine, toks: &[u32]| {
+        eng.set_tokens(0, toks);
+        let mut p0 = 0usize;
+        while p0 < toks.len() { let t = (toks.len() - p0).min(eng.chunk); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, p0, t, false, false); cb.commit(); cb.waitUntilCompleted(); p0 += t; }
+    };
+    let (ed, _t, toks) = load();
+    let l = toks.len();
+    assert!(l > D + 2, "prompt too short for D={D}");
+    let pos = std::env::var("INK_POS").ok().and_then(|v| v.parse().ok()).filter(|&p| p + D + 1 <= l).unwrap_or(l - D - 1);
+    prefill(&ed, &toks[..pos]);
+    let mut dam = Vec::new();
+    let mut dh: Vec<Vec<f32>> = Vec::new();
+    for i in 0..D {
+        ed.set_tokens(pos + i, &[toks[pos + i]]);
+        ed.gen_reserve(pos + i);
+        ed.step(pos + i, true, true).waitUntilCompleted();
+        dam.push(ed.token_at(pos + i + 1));
+        dh.push(unsafe { std::slice::from_raw_parts(ed.arena_ptr().add(ed.ar.fout as usize), E) }.to_vec());
+    }
+    let (eb, _t2, _) = load();
+    *eb.vlog.borrow_mut() = Some(eb.gpu.buffer((8 * VPAD + 8 * DE + 512) * 4));
+    prefill(&eb, &toks[..pos]);
+    eb.set_tokens(pos, &toks[pos..pos + D]);
+    eb.reserve(pos + D + 2, true);
+    eb.ensure_batch(D);
+    let cb = eb.gpu.cmd();
+    eb.encode_prefill_verify(&cb, pos, D);
+    cb.commit(); cb.waitUntilCompleted();
+    let mut ok = 0;
+    let vl = eb.vlog.borrow().clone().unwrap();
+    let hbase = D * VPAD;
+    for i in 0..D {
+        let v = eb.token_at(pos + i + 1);
+        if v == dam[i] { ok += 1; }
+        let vh = unsafe { std::slice::from_raw_parts((vl.contents().as_ptr() as *const f32).add(hbase + i * E), E) };
+        let (mut ss, mut mx) = (0.0f32, 0.0f32);
+        for j in 0..E { let d = dh[i][j] - vh[j]; ss += d * d; if d.abs() > mx { mx = d.abs(); } }
+        // CPU argmax over the dumped row-i logits (vlog at i*VPAD)
+        let lgf = unsafe { std::slice::from_raw_parts((vl.contents().as_ptr() as *const f32).add(i * VPAD), eb.n_vocab) };
+        let (mut cbest, mut cidx) = (f32::MIN, 0usize);
+        for (j, &x) in lgf.iter().enumerate() { if x > cbest { cbest = x; cidx = j; } }
+        eprintln!("[vrows] D={D} pos={pos} row {i} (p={}): decode={} gpu={} cpu={} {} hidrmse={:.5} hidmax={:.4}", pos + i, dam[i], v, cidx, if v == dam[i] { "OK" } else { "XX" }, (ss / E as f32).sqrt(), mx);
+    }
+    eprintln!("[vrows] {ok}/{D} rows match");
+}
+
+/// Compare the 4 DSpark tap rows at one position captured by a DECODE step vs a PREFILL chunk. The draft is
+/// trained on prefill taps (tapsdump); if the live decode taps differ, the draft's KV cache (and acceptance) is off.
+fn vtaps(o: &Opts) {
+    const E: usize = 2304;
+    let load = || {
+        let eng = Engine::load(&o.model, o.ctx);
+        eng.reserve(o.ctx, false);
+        eng.ensure_batch(eng.chunk);
+        let tk = Tokenizer::load(&eng.g);
+        let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+        let toks = tk.encode(&text, true);
+        *eng.taps.borrow_mut() = Some(eng.gpu.buffer(4 * 64 * E * 4));
+        eng.taps_rows.set(64);
+        (eng, tk, toks)
+    };
+    let pchunk = 64usize;
+    let prefill = |eng: &Engine, toks: &[u32]| {
+        eng.set_tokens(0, toks);
+        let mut p0 = 0;
+        while p0 < toks.len() { let t = (toks.len() - p0).min(pchunk); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, p0, t, false, false); cb.commit(); cb.waitUntilCompleted(); p0 += t; }
+    };
+    let read_tap = |eng: &Engine, slot: usize, row: usize| -> Vec<f32> {
+        let b = eng.taps.borrow().clone().unwrap();
+        unsafe { std::slice::from_raw_parts((b.contents().as_ptr() as *const f32).add((slot * 64 + row) * E), E) }.to_vec()
+    };
+    let pos = std::env::var("INK_POS").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+    let (ed, _t, toks) = load();
+    assert!(pos + 1 < toks.len());
+    prefill(&ed, &toks[..pos]);
+    ed.set_tokens(pos, &[toks[pos]]);
+    ed.gen_reserve(pos);
+    ed.step(pos, true, true).waitUntilCompleted();
+    let dt: Vec<Vec<f32>> = (0..4).map(|s| read_tap(&ed, s, 0)).collect();
+    let (eb, _t2, _) = load();
+    prefill(&eb, &toks[..=pos]);
+    let row = pos - (pos / pchunk) * pchunk;
+    for s in 0..4 {
+        let pt = read_tap(&eb, s, row);
+        let (mut ss, mut mx) = (0.0f32, 0.0f32);
+        for i in 0..E { let d = dt[s][i] - pt[i]; ss += d * d; if d.abs() > mx { mx = d.abs(); } }
+        eprintln!("[vtaps] pos={pos} slot {s}: rmse={:.6} max={:.5} decode0..2={:.4} {:.4} {:.4} prefill0..2={:.4} {:.4} {:.4}",
+                  (ss / E as f32).sqrt(), mx, dt[s][0], dt[s][1], dt[s][2], pt[0], pt[1], pt[2]);
+    }
+}
+
 fn main() {
     let (cmd, o) = parse();
     match cmd.as_str() {
         "check" => check(&o),
+        "vrow" => vrow(&o),
+        "vrows" => vrows(&o),
+        "vtaps" => vtaps(&o),
         "debug" => debug(&o),
         "prof" => prof(&o),
         "routes" => routes(&o),

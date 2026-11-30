@@ -489,7 +489,7 @@ impl<'a> Spec<'a> {
         let taps = eng.gpu.buffer(4 * 64 * DE * 4);
         *eng.taps.borrow_mut() = Some(taps);
         eng.taps_rows.set(64);
-        let vlog = eng.gpu.buffer((8 * VPAD + 8 * DE) * 4);
+        let vlog = eng.gpu.buffer((8 * VPAD + 8 * DE + 512) * 4);
         *eng.vlog.borrow_mut() = Some(vlog);
         Spec { eng, d, lane, n_past: 0, gen: 0, n_draft: 0, n_acc: 0, n_rounds: 0, draft_time: Duration::ZERO, verify_time: Duration::ZERO, gen_time: Duration::ZERO }
     }
@@ -507,8 +507,11 @@ impl<'a> Spec<'a> {
         let mut p0 = 0usize;
         while p0 < toks.len() {
             let t = (toks.len() - p0).min(PCHUNK);
+            // the last chunk also computes the argmax of the final prompt position: the first generated
+            // token is read from it directly (re-stepping that position would double-apply its conv tap).
+            let last = p0 + t == toks.len();
             let cb = self.eng.gpu.cmd();
-            self.eng.encode_prefill(&cb, p0, t, false, false);
+            self.eng.encode_prefill(&cb, p0, t, last, last);
             cb.commit();
             cb.waitUntilCompleted();
             self.d.inject(p0, t, 0);
@@ -526,16 +529,19 @@ impl<'a> Spec<'a> {
         self.lane_select();
         let p = self.n_past;                       // first free position (the token we generate)
         if p == 0 { return self.eng.token_at(0); }
-        self.eng.gen_reserve(p - 1);
-        self.eng.step(p - 1, true, true).waitUntilCompleted();   // argmax at position p-1 -> token for p
+        // token_at(p) is the greedy argmax of position p-1, already computed by whatever committed p-1
+        // (prefill_prompt's last chunk, or the previous round's verify). Do NOT re-step p-1: its conv
+        // state is already in the cache, and re-running the position double-applies the conv tap.
         let x = self.eng.token_at(p);
-        // commit x at position p (process it so its KV/conv state exists), then it anchors the draft
-        let pos = p;
-        self.eng.set_tokens(pos, &[x]);
-        self.eng.gen_reserve(pos);
-        self.eng.step(pos, true, false).waitUntilCompleted();
-        self.n_past = pos + 1;
-        self.d.inject(pos, 1, 0);
+        let dbg = std::env::var("INK_SPEC_TOKS").is_ok();
+        if dbg { eprintln!("[decode_one] p={p} lane={} x={x}", self.eng.lane()); }
+        // commit x at position p (process it so its KV/conv state exists), then it anchors the draft.
+        // argmax=true leaves the argmax of position p (predicting p+1) for the next op to read.
+        self.eng.set_tokens(p, &[x]);
+        self.eng.gen_reserve(p);
+        self.eng.step(p, true, true).waitUntilCompleted();
+        self.n_past = p + 1;
+        self.d.inject(p, 1, 0);
         x
     }
 
@@ -543,8 +549,11 @@ impl<'a> Spec<'a> {
     /// exactly as llama.cpp's server does), verify in one target prefill, accept the prefix.
     /// Returns the accepted draft tokens and the target's pick (replacement or bonus).
     pub fn round(&mut self) -> (Vec<u32>, u32) {
-        let pos0 = self.n_past;              // the next free position; id_last sits at pos0-1
+        let pos0 = self.n_past;              // the next free position; the anchor sits at pos0-1
         let id_last = self.eng.token_at(pos0 - 1);
+        // invariant: token_at(pos0) is the target's greedy pick for position pos0, computed when pos0-1 was
+        // committed. Validating ds[0] against it is why the anchor must NOT be re-processed in the verify.
+        let anchor_pred = self.eng.token_at(pos0);
         let room = self.eng.max_ctx.saturating_sub(self.n_past + 2);
         let d_override = std::env::var("INK_SPEC_D").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(7);
         let D = 7.min(room).min(d_override);
@@ -554,37 +563,48 @@ impl<'a> Spec<'a> {
         let ds = self.d.propose(pos0, id_last, D);
         self.draft_time += t0.elapsed();
         self.n_draft += D;
-        // ---- verify: one batched prefill of [id_last, d1..dD] placed at pos0-1 (id_last at its REAL
-        //      position; d1.. at pos0..pos0+D-1) so the target's predictions line up with positions.
-        let t = D + 1;
+        // ---- verify: batch the D draft tokens at pos0..pos0+D-1. The anchor at pos0-1 is already in the K/V
+        //      and conv state; re-including it would double-apply its conv tap (measured: corrupts row 0).
+        //      verify row i (draft ds[i] at pos0+i) writes the argmax of position pos0+i to toks[pos0+i+1].
         self.lane_select();
-        let mut batch = Vec::with_capacity(t);
-        batch.push(id_last);
-        batch.extend_from_slice(&ds);
-        self.eng.set_tokens(pos0 - 1, &batch);
-        self.eng.reserve(pos0 + t + 1, true);
-        self.eng.ensure_batch(t);
+        let cs_snap = self.eng.save_cs();
+        self.eng.set_tokens(pos0, &ds);
+        self.eng.reserve(pos0 + D + 2, true);
+        self.eng.ensure_batch(D);
         let t0 = Instant::now();
         let cb = self.eng.gpu.cmd();
-        self.eng.encode_prefill_verify(&cb, pos0 - 1, t);
+        self.eng.encode_prefill_verify(&cb, pos0, D);
         cb.commit();
         cb.waitUntilCompleted();
         self.verify_time += t0.elapsed();
-        // ---- accept the longest matching prefix (verify row i writes argmax to toks[pos0+i]; row i
-        //      sits at pos0-1+i predicting position pos0+i, so d_j (at pos0+j-1) is right iff
-        //      toks[pos0+j-1] == d_j).
+        // ---- accept the longest matching prefix:
+        //   ds[0] (for pos0)   vs anchor_pred (argmax of pos0-1, already known)
+        //   ds[i] (for pos0+i) vs verify row i-1's argmax = toks[pos0+i]   (i >= 1)
         let mut k = 0usize;
-        while k < D {
-            let pred = self.eng.token_at(pos0 + k);
-            if ds[k] == pred && ds[k] != EOS { k += 1; } else { break; }
+        if D > 0 && ds[0] == anchor_pred && ds[0] != EOS {
+            k = 1;
+            while k < D { let pred = self.eng.token_at(pos0 + k); if ds[k] == pred && ds[k] != EOS { k += 1; } else { break; } }
         }
-        let new_last = self.eng.token_at(pos0 + k);
+        let new_last = if k == 0 { anchor_pred } else { self.eng.token_at(pos0 + k) };
         if std::env::var("INK_SPEC_DEBUG").is_ok() {
-            let preds: Vec<u32> = (0..=D).map(|i| self.eng.token_at(pos0 + i)).collect();
+            let preds: Vec<u32> = (0..=D).map(|i| if i == 0 { anchor_pred } else { self.eng.token_at(pos0 + i) }).collect();
             eprintln!("[spec] round pos0={pos0} id_last={id_last} ds={ds:?} preds={preds:?} k={k} new_last={new_last}");
         }
-        // ---- commit: the k accepted drafts at pos0..pos0+k-1 plus the target's pick at pos0+k
-        self.d.inject(pos0, k + 1, 0);
+        // ---- commit the accepted prefix (ds[..k]) + the target's pick with DECODE steps: the parity baseline is a pure
+        // decode loop, and a batched prefill's fp16 rounding differs enough (~0.1 rmse) to flip an occasional
+        // near-tie over a long run. Decode steps keep the committed state bit-for-bit on the baseline trajectory;
+        // each step also captures the DSpark taps, so the draft cache is populated correctly.
+        self.eng.load_cs(&cs_snap);
+        let mut commit = ds[..k].to_vec();
+        commit.push(new_last);
+        let lastj = commit.len() - 1;
+        for (j, &tok) in commit.iter().enumerate() {
+            let p = pos0 + j;
+            self.eng.set_tokens(p, &[tok]);
+            self.eng.gen_reserve(p);
+            self.eng.step(p, true, j == lastj).waitUntilCompleted();   // logits for the slot-3 tap
+            self.d.inject(p, 1, 0);
+        }
         self.n_past = pos0 + k + 1;
         self.n_acc += k;
         self.n_rounds += 1;
