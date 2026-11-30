@@ -786,6 +786,24 @@ fn unioncheck(o: &Opts) {
              unions.iter().sum::<f64>() / unions.len().max(1) as f64, pct(0.1), pct(0.5), pct(0.9));
 }
 
+/// dev: one four-token prefill, for A/B correctness of the verifier MoE path
+fn pfcheck(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); }
+    eng.reserve(64, false); eng.ensure_batch(4); eng.reset();
+    let toks: [u32; 4] = [1000, 2000, 3000, 4000];
+    eng.set_tokens(0, &toks);
+    let cb = eng.gpu.cmd();
+    let t0 = Instant::now();
+    eng.encode_prefill(&cb, 0, 4, true, true);
+    cb.commit(); cb.waitUntilCompleted();
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    let lo = eng.logits();
+    let mut h = 0xcbf29ce484222325u64;
+    for &x in &lo[..64] { h ^= x.to_bits() as u64; h = h.wrapping_mul(0x100000001b3); }
+    println!("pf4 {ms:.2} ms argmax={} hash={:016x}", eng.token_at(4), h);
+}
+
 /// dev: n-gram acceptance over the recorded tumwater fixture
 fn draftcheck(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
@@ -890,6 +908,7 @@ fn main() {
         "routes" => routes(&o),
         "vcost" => vcost(&o),
         "draftcheck" => draftcheck(&o),
+        "pfcheck" => pfcheck(&o),
         "unioncheck" => unioncheck(&o),
         "prof_pf" => prof_pf(&o),
         "kmoe" => {

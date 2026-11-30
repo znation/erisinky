@@ -1491,7 +1491,8 @@ kernel void k_moe_down4_q2(device const uchar * W [[buffer(0)]], device const uc
             const uint row=row0+rr; device const float *w=(device const float*)(PB+a.convw_off)+row*4;
             device float *hs[4]={CS+a.cs0+row*3,CS+a.cs1+row*3,CS+a.cs2+row*3,CS+a.cs3+row*3};
             const float ys[4]={y0,y1,y2,y3}; uint outs[4]={a.out0,a.out1,a.out2,a.out3}; int ress[4]={a.res0,a.res1,a.res2,a.res3};
-            for(int r=0;r<4;r++){device float*hh=hs[r];float a0=hh[0],b0=hh[1],c0=hh[2];float cv=w[0]*a0+w[1]*b0+w[2]*c0+w[3]*ys[r];hh[0]=b0;hh[1]=c0;hh[2]=ys[r];A[outs[r]+row]=A[ress[r]+row]+(ys[r]+cv)*0.4472135954999579f;}
+            if (a.pad0 != 0) { for(int r=0;r<4;r++) A[outs[r]+row]=ys[r]; }
+            else for(int r=0;r<4;r++){device float*hh=hs[r];float a0=hh[0],b0=hh[1],c0=hh[2];float cv=w[0]*a0+w[1]*b0+w[2]*c0+w[3]*ys[r];hh[0]=b0;hh[1]=c0;hh[2]=ys[r];A[outs[r]+row]=A[ress[r]+row]+(ys[r]+cv)*0.4472135954999579f;}
         }
     }
 }
@@ -1630,6 +1631,7 @@ kernel void k_moe_down2_q2(device const uchar * W [[buffer(0)]], device const uc
         if (lane == 0) {
             const uint row = row0 + rr;
             device const float * w = (device const float *) (PB + a.convw_off) + row * 4;
+            if (a.pad0 != 0) { A[a.out0 + row] = y0; A[a.out1 + row] = y1; continue; }
             {
                 device float * h = CS + a.cs0 + row * 3;
                 const float h0 = h[0], h1 = h[1], h2 = h[2];
@@ -1682,6 +1684,7 @@ kernel void k_moe_down2(device const uchar * W [[buffer(0)]], device const uchar
         if (lane == 0) {
             const uint row = row0 + rr;
             device const float * w = (device const float *) (PB + a.convw_off) + row * 4;
+            if (a.pad0 != 0) { A[a.out0 + row] = y0; A[a.out1 + row] = y1; continue; }
             {
                 device float * h = CS + a.cs0 + row * 3;
                 const float h0 = h[0], h1 = h[1], h2 = h[2];

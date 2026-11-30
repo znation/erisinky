@@ -3631,6 +3631,38 @@ impl Engine {
         else { self.gemm(e, C_ROUTER, &[rs], n); }
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: nn_, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
+        if t == 4 && std::env::var("INK_VERIFY4").is_ok() {
+            // Four draft tokens are independent through the MoE. Two exact two-row unions cover
+            // the four rows; each pair's experts are read once. Raw down output leaves FFN
+            // post-conv/state to the ordinary per-token prefill epilogue below.
+            let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
+            let out = va.alloc(&live);
+            for (r0, r1) in [(0usize, 1usize), (2usize, 3usize)] {
+                let ua = UnionArgs { sel0: b.sel + (r0 * 16) as u32, sel1: b.sel + (r1 * 16) as u32,
+                                     u_id: self.ar.u_id, u_w0: self.ar.u_w0, u_w1: self.ar.u_w1, u_cnt: self.ar.u_cnt, pad: [0; 2] };
+                self.go(e, C_GU, "k_moe_union", &ua, (1, 1, 1), 32);
+                let ma = Moe2Args {
+                    u_id: self.ar.u_id, u_w0: self.ar.u_w0, u_w1: self.ar.u_w1, u_cnt: self.ar.u_cnt,
+                    sel0: b.sel + (r0 * 16) as u32, sel1: b.sel + (r1 * 16) as u32,
+                    x0: x + (r0 * E) as u32, x1: x + (r1 * E) as u32,
+                    act0: b.act + (r0 * TOPK * FF) as u32, act1: b.act + (r1 * TOPK * FF) as u32,
+                    gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes, gu_type: l.gu.ty,
+                    dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes, dn_type: l.dn.ty,
+                    out0: b.ffn_y + (r0 * E) as u32, out1: b.ffn_y + (r1 * E) as u32,
+                    res0: 0, res1: 0, cs0: 0, cs1: 0, convw_off: l.ffn_post_conv,
+                    beta: self.situ_beta, lbeta: self.situ_lbeta, pad: [1, 0],
+                };
+                self.go(e, C_GU, "k_moe_gu2", &ma, (FF / 4, 2 * TOPK, 1), 128);
+                self.go(e, C_DOWN, if l.dn.ty == 42 { "k_moe_down2_q2" } else { "k_moe_down2" }, &ma, (E / 4, 1, 1), 64);
+            }
+            let cv = ConvBArgs { y_off: sh(b.ffn_y, E), ldy: es, res_off: sh(vo(mid), E), out_off: sh(vo(out), E),
+                                 cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv, has_res: 1, pad: 0 };
+            self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
+            let su = StateArgs { x_off: sh(b.ffn_y, E), ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
+                                 nch: es, t: tt, hist_off: hist_base + ((2 * NKV * HD + E) * 3) as u32, hist_stride, pad: 0 };
+            self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
+            return out;
+        }
         if t == 1 && (std::env::var("INK_DECODE_MOE").is_ok() || !self.hgemm) {
             let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
             let out = va.alloc(&live);
