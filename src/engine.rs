@@ -2673,7 +2673,7 @@ impl Engine {
         // ---- experts: one union list, one weight read per distinct expert, both rows in the same tiles
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
-        if std::env::var("INK_DUO_UNION").is_err() {
+        if std::env::var("INK_DUO_PER_ROW").is_ok() {
             for r in 0..2 {
                 let a = &a[r];
                 let ma = MoeArgs {
