@@ -250,7 +250,7 @@ pub struct BArena {
     cat_u: [u32; 4], cat_m: [u32; 4], gain_o: [u32; 4], forget_o: [u32; 4],
     xh: [u32; 3], agh: u32, xgh: u32, acth: u32, cath: [u32; 4], gh: [u32; 4],
     tl: [u32; NTC], ind: u32, aw: u32, fh: u32, sk: u32, sv: u32,
-    wo_y: u32, ffn_y: u32, rlog: u32, sel: u32, perm: u32, inv: u32, tiles: u32, ntiles: u32, act: u32, yd: u32, end: u32,
+    wo_y: u32, ffn_y: u32, rlog: u32, sel: u32, perm: u32, inv: u32, tiles: u32, ntiles: u32, act: u32, v4act: u32, yd: u32, end: u32,
     /// tokens this layout was sized for (0: no batch arena allocated)
     cap: usize,
 }
@@ -285,7 +285,7 @@ impl BArena {
         // sliding-window K/V scratch of the batch: [guard | window history | batch keys | guard] per group, half
         b.sk = take(NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4); b.sv = take(NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4);
         b.perm = take(t * TOPK); b.inv = take(t * TOPK); b.tiles = take(fb((t * TOPK / 32 + NEXP + 1) * 4)); b.ntiles = take(64);
-        b.act = take(fb(t * TOPK * FF)); b.yd = take(hf(t * TOPK * E));
+        b.act = take(fb(t * TOPK * FF)); b.v4act = take(4 * MAX_SPEC * TOPK * FF); b.yd = take(hf(t * TOPK * E));
         b.end = o;
         b
     }
@@ -395,7 +395,8 @@ impl Arena {
         let samax = l.t(((MAX_SPEC + 1).max(rows)) * 2 * 256);
         let logits = l.t(vocab_pad);
         let amax = l.t(2 * 256);
-        let u_id = l.f(rows * TOPK); let u_w0 = l.f(rows * TOPK); let u_w1 = l.f(rows * TOPK); let u_w2 = l.f(rows * TOPK); let u_w3 = l.f(rows * TOPK); let u_cnt = l.f(1);
+        let urows = rows.max(MAX_SPEC);
+        let u_id = l.f(urows * TOPK); let u_w0 = l.f(urows * TOPK); let u_w1 = l.f(urows * TOPK); let u_w2 = l.f(urows * TOPK); let u_w3 = l.f(urows * TOPK); let u_cnt = l.f(1);
         Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, q1q, q1r, slogits, samax, logits, amax, total: l.o, rows, vocab_pad, part_len, u_id, u_w0, u_w1, u_w2, u_w3, u_cnt }
     }
     pub fn vec(i: usize) -> u32 { (i * E) as u32 }
@@ -3635,12 +3636,30 @@ impl Engine {
         else { self.gemm(e, C_ROUTER, &[rs], n); }
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: nn_, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
-        if t == 4 && std::env::var("INK_VERIFY4").is_ok() {
+        if t == 4 && !self.hgemm && std::env::var("INK_VERIFY4").is_ok() {
             // Four draft tokens are independent through the MoE. Two exact two-row unions cover
             // the four rows; each pair's experts are read once. Raw down output leaves FFN
             // post-conv/state to the ordinary per-token prefill epilogue below.
             let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
             let out = va.alloc(&live);
+            if std::env::var("INK_MOE4").is_ok() && l.dn.ty == 42 {
+                let ua = Union4Args { sel0: b.sel, sel1: b.sel + 16, sel2: b.sel + 32, sel3: b.sel + 48,
+                                      u_id: self.ar.u_id, u_w0: self.ar.u_w0, u_w1: self.ar.u_w1,
+                                      u_w2: self.ar.u_w2, u_w3: self.ar.u_w3, u_cnt: self.ar.u_cnt, pad: [0; 2] };
+                self.go(e, C_GU, "k_moe_union4", &ua, (1, 1, 1), 32);
+                let ma = Moe4Args {
+                    u_id: self.ar.u_id, u_w0: self.ar.u_w0, u_w1: self.ar.u_w1, u_w2: self.ar.u_w2, u_w3: self.ar.u_w3, u_cnt: self.ar.u_cnt,
+                    x0: x, x1: x + E as u32, x2: x + 2 * E as u32, x3: x + 3 * E as u32,
+                    act0: b.v4act, act1: b.v4act + (4 * TOPK * FF) as u32, act2: b.v4act + (8 * TOPK * FF) as u32, act3: b.v4act + (12 * TOPK * FF) as u32,
+                    gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes, gu_type: l.gu.ty,
+                    dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes, dn_type: l.dn.ty,
+                    out0: b.ffn_y, out1: b.ffn_y + E as u32, out2: b.ffn_y + 2 * E as u32, out3: b.ffn_y + 3 * E as u32,
+                    res0: 0, res1: 0, res2: 0, res3: 0, cs0: 0, cs1: 0, cs2: 0, cs3: 0, convw_off: l.ffn_post_conv,
+                    beta: self.situ_beta, lbeta: self.situ_lbeta, pad: [1, 0],
+                };
+                self.go(e, C_GU, "k_moe_gu4", &ma, (FF / 4, 4 * TOPK, 1), 128);
+                self.go(e, C_DOWN, "k_moe_down4_q2", &ma, (E / 4, 1, 1), 64);
+            } else {
             for (r0, r1) in [(0usize, 1usize), (2usize, 3usize)] {
                 let ua = UnionArgs { sel0: b.sel + (r0 * 16) as u32, sel1: b.sel + (r1 * 16) as u32,
                                      u_id: self.ar.u_id, u_w0: self.ar.u_w0, u_w1: self.ar.u_w1, u_cnt: self.ar.u_cnt, pad: [0; 2] };
@@ -3649,7 +3668,7 @@ impl Engine {
                     u_id: self.ar.u_id, u_w0: self.ar.u_w0, u_w1: self.ar.u_w1, u_cnt: self.ar.u_cnt,
                     sel0: b.sel + (r0 * 16) as u32, sel1: b.sel + (r1 * 16) as u32,
                     x0: x + (r0 * E) as u32, x1: x + (r1 * E) as u32,
-                    act0: b.act + (r0 * TOPK * FF) as u32, act1: b.act + (r1 * TOPK * FF) as u32,
+                    act0: b.v4act + (r0 * 2 * TOPK * FF) as u32, act1: b.v4act + (r1 * 2 * TOPK * FF) as u32,
                     gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes, gu_type: l.gu.ty,
                     dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes, dn_type: l.dn.ty,
                     out0: b.ffn_y + (r0 * E) as u32, out1: b.ffn_y + (r1 * E) as u32,
@@ -3658,6 +3677,7 @@ impl Engine {
                 };
                 self.go(e, C_GU, "k_moe_gu2", &ma, (FF / 4, 2 * TOPK, 1), 128);
                 self.go(e, C_DOWN, if l.dn.ty == 42 { "k_moe_down2_q2" } else { "k_moe_down2" }, &ma, (E / 4, 1, 1), 64);
+            }
             }
             let cv = ConvBArgs { y_off: sh(b.ffn_y, E), ldy: es, res_off: sh(vo(mid), E), out_off: sh(vo(out), E),
                                  cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv, has_res: 1, pad: 0 };

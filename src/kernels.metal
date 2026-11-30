@@ -1441,16 +1441,35 @@ kernel void k_moe_gu4(device const uchar * W [[buffer(0)]], device const uchar *
     const ulong base=(ulong(a.gu_hi)<<32|a.gu_lo)+(ulong)e*a.gu_expert_bytes;
     device const uchar * wp[2] = { wptr(W,W2,base+(ulong)i*a.gu_row_bytes), wptr(W,W2,base+(ulong)(FF+i)*a.gu_row_bytes) };
     float s0[2]={0,0}, s1[2]={0,0}, s2[2]={0,0}, s3[2]={0,0};
-    if (a.gu_type==10 && w0!=0 && w1!=0 && w2!=0 && w3!=0) dot_q2k4<2>(wp,E/16,A+a.x0,A+a.x1,A+a.x2,A+a.x3,lane,s0,s1,s2,s3);
-    else {
-        if (w0!=0) dot_q2k<2>(wp,E/16,A+a.x0,lane,s0);
-        if (w1!=0) dot_q2k<2>(wp,E/16,A+a.x1,lane,s1);
-        if (w2!=0) dot_q2k<2>(wp,E/16,A+a.x2,lane,s2);
-        if (w3!=0) dot_q2k<2>(wp,E/16,A+a.x3,lane,s3);
+    if (a.gu_type == 10) {
+        dot_q2k2<2>(wp,E/16,A+a.x0,A+a.x1,lane,s0,s1);
+        dot_q2k2<2>(wp,E/16,A+a.x2,A+a.x3,lane,s2,s3);
+    } else if (a.gu_type == 42) {
+        dot_q2_02<2>(wp,E/64,A+a.x0,A+a.x1,lane,s0,s1);
+        dot_q2_02<2>(wp,E/64,A+a.x2,A+a.x3,lane,s2,s3);
+    } else if (a.gu_type == 12) {
+        if (w0!=0) dot_q4k<2>(wp,E/256,A+a.x0,lane,s0);
+        if (w1!=0) dot_q4k<2>(wp,E/256,A+a.x1,lane,s1);
+        if (w2!=0) dot_q4k<2>(wp,E/256,A+a.x2,lane,s2);
+        if (w3!=0) dot_q4k<2>(wp,E/256,A+a.x3,lane,s3);
+    } else if (a.gu_type == 14) {
+        if (w0!=0) dot_q6k<2>(wp,E/256,A+a.x0,lane,s0);
+        if (w1!=0) dot_q6k<2>(wp,E/256,A+a.x1,lane,s1);
+        if (w2!=0) dot_q6k<2>(wp,E/256,A+a.x2,lane,s2);
+        if (w3!=0) dot_q6k<2>(wp,E/256,A+a.x3,lane,s3);
+    } else {
+        if (w0!=0) dot_bf16<2>(wp,E,A+a.x0,lane,s0);
+        if (w1!=0) dot_bf16<2>(wp,E,A+a.x1,lane,s1);
+        if (w2!=0) dot_bf16<2>(wp,E,A+a.x2,lane,s2);
+        if (w3!=0) dot_bf16<2>(wp,E,A+a.x3,lane,s3);
     }
+    const float gt0=simd_sum(s0[0]), up0=simd_sum(s0[1]);
+    const float gt1=simd_sum(s1[0]), up1=simd_sum(s1[1]);
+    const float gt2=simd_sum(s2[0]), up2=simd_sum(s2[1]);
+    const float gt3=simd_sum(s3[0]), up3=simd_sum(s3[1]);
     if (lane==0) {
-        const float gt[4]={simd_sum(s0[0]),simd_sum(s1[0]),simd_sum(s2[0]),simd_sum(s3[0])};
-        const float up[4]={simd_sum(s0[1]),simd_sum(s1[1]),simd_sum(s2[1]),simd_sum(s3[1])};
+        const float gt[4]={gt0,gt1,gt2,gt3};
+        const float up[4]={up0,up1,up2,up3};
         const float w[4]={w0,w1,w2,w3}; device float * out[4]={A+a.act0+slot*FF+i,A+a.act1+slot*FF+i,A+a.act2+slot*FF+i,A+a.act3+slot*FF+i};
         for (int r=0;r<4;r++) if (w[r]!=0) *out[r] = a.beta*tanh(gt[r]/a.beta)*sigm(gt[r])*(a.lbeta>0?a.lbeta*tanh(up[r]/a.lbeta):up[r]);
     }
@@ -1470,20 +1489,10 @@ kernel void k_moe_down4_q2(device const uchar * W [[buffer(0)]], device const uc
         if (w0==0&&w1==0&&w2==0&&w3==0) continue;
         const int e=(int)A[a.u_id+slot];
         device const uchar * eb=wptr(W,W2,base+(ulong)e*a.dn_expert_bytes);
-        if (w0!=0&&w1!=0&&w2!=0&&w3!=0) {
-            device const float4 * x40=(device const float4*)(A+a.act0+slot*FF+b*32);
-            device const float4 * x41=(device const float4*)(A+a.act1+slot*FF+b*32);
-            device const float4 * x42=(device const float4*)(A+a.act2+slot*FF+b*32);
-            device const float4 * x43=(device const float4*)(A+a.act3+slot*FF+b*32);
-            float4 x0[8],x1[8],x2[8],x3[8]; for(int i=0;i<8;i++){x0[i]=x40[i];x1[i]=x41[i];x2[i]=x42[i];x3[i]=x43[i];}
-            down_rows4_q2<DN_NR>(eb,row0,a.dn_row_bytes,b,x0,x1,x2,x3,w0,w1,w2,w3,acc0,acc1,acc2,acc3);
-        } else {
-            const int rr=0; (void)rr;
-            if (w0!=0){device const float4*x=(device const float4*)(A+a.act0+slot*FF+b*32);float4 xv[8];for(int i=0;i<8;i++)xv[i]=x[i];down_rows<DN_NR>(eb,row0,a.dn_row_bytes,42,b,xv,w0,acc0);}
-            if (w1!=0){device const float4*x=(device const float4*)(A+a.act1+slot*FF+b*32);float4 xv[8];for(int i=0;i<8;i++)xv[i]=x[i];down_rows<DN_NR>(eb,row0,a.dn_row_bytes,42,b,xv,w1,acc1);}
-            if (w2!=0){device const float4*x=(device const float4*)(A+a.act2+slot*FF+b*32);float4 xv[8];for(int i=0;i<8;i++)xv[i]=x[i];down_rows<DN_NR>(eb,row0,a.dn_row_bytes,42,b,xv,w2,acc2);}
-            if (w3!=0){device const float4*x=(device const float4*)(A+a.act3+slot*FF+b*32);float4 xv[8];for(int i=0;i<8;i++)xv[i]=x[i];down_rows<DN_NR>(eb,row0,a.dn_row_bytes,42,b,xv,w3,acc3);}
-        }
+        if (w0!=0){device const float4*x=(device const float4*)(A+a.act0+slot*FF+b*32);float4 xv[8];for(int i=0;i<8;i++)xv[i]=x[i];down_rows<DN_NR>(eb,row0,a.dn_row_bytes,42,b,xv,w0,acc0);}
+        if (w1!=0){device const float4*x=(device const float4*)(A+a.act1+slot*FF+b*32);float4 xv[8];for(int i=0;i<8;i++)xv[i]=x[i];down_rows<DN_NR>(eb,row0,a.dn_row_bytes,42,b,xv,w1,acc1);}
+        if (w2!=0){device const float4*x=(device const float4*)(A+a.act2+slot*FF+b*32);float4 xv[8];for(int i=0;i<8;i++)xv[i]=x[i];down_rows<DN_NR>(eb,row0,a.dn_row_bytes,42,b,xv,w2,acc2);}
+        if (w3!=0){device const float4*x=(device const float4*)(A+a.act3+slot*FF+b*32);float4 xv[8];for(int i=0;i<8;i++)xv[i]=x[i];down_rows<DN_NR>(eb,row0,a.dn_row_bytes,42,b,xv,w3,acc3);}
     }
     for (int rr=0;rr<DN_NR;rr++) {
         const float y0=simd_sum(acc0[rr]), y1=simd_sum(acc1[rr]), y2=simd_sum(acc2[rr]), y3=simd_sum(acc3[rr]);
