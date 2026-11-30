@@ -531,6 +531,12 @@ fn vdiag(o: &Opts) {
             let cb = ed.gpu.cmd();
             ed.encode_prefill(&cb, 0, lenb, false, false);
             cb.commit(); cb.waitUntilCompleted();
+            if k == 1 {
+                let chi = 2usize * 8 * 128 * 3;
+                let rd = |p: *const f32, c: usize| unsafe { std::slice::from_raw_parts(p.add(chi + c * 3), 3) };
+                let fmt = |s: &[f32]| s.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(",");
+                eprintln!("[cs-prefill-d] c=0: [{}]", fmt(rd(ed.cs_ptr(), 0)));
+            }
             ed.stop.set(k);
             ed.gen_reserve(lenb - 1);
             ed.step(lenb - 1, true, true).waitUntilCompleted();
@@ -542,19 +548,72 @@ fn vdiag(o: &Opts) {
             let cb = ebs.gpu.cmd();
             ebs.encode_prefill(&cb, 0, lenb, false, false);
             cb.commit(); cb.waitUntilCompleted();
+            if k == 1 {
+                // carried conv states right after the PREFILLS (before any step/verify)
+                let chi = 2usize * 8 * 128 * 3;
+                let rd = |p: *const f32, c: usize| unsafe { std::slice::from_raw_parts(p.add(chi + c * 3), 3) };
+                let fmt = |s: &[f32]| s.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(",");
+                for c in [0usize, 1, 2, 2303] {
+                    eprintln!("[cs-carried] c={c}: d=[{}] b=[{}]", fmt(rd(ed.cs_ptr(), c)), fmt(rd(ebs.cs_ptr(), c)));
+                }
+            }
             let mut b2 = vec![toks_ref[lenb - 1]];
             b2.extend_from_slice(&[777u32; 7]);
             ebs.set_tokens(lenb - 1, &b2);
             ebs.reserve(lenb + 12, true);
             ebs.ensure_batch(8);
+            eprintln!("[bisect-dbg] k={k} PRE-verify last_out={} last_mid={} (after prefill)", ebs.last_out.get(), ebs.last_mid.get());
             ebs.stop.set(k);
             ebs.reset_done();
             let cb = ebs.gpu.cmd();
             ebs.encode_prefill_verify(&cb, lenb - 1, 8);
             cb.commit(); cb.waitUntilCompleted();
-            let lo2 = ebs.last_out.get();
-            eprintln!("[bisect-dbg] k={k} batch last_out={} last_mid={}", lo2, ebs.last_mid.get());
+            {
+                // final hidden from the PARTIAL chain: decode ar.fout vs verify vlog row 0 (8*vp..8*vp+E floats)
+                let da = ed.arena_ptr();
+                let fout = unsafe { std::slice::from_raw_parts(da.add(ed.ar.fout as usize), 2304) };
+                let vvh = ebs.vlog.borrow().clone();
+                if let Some(vlog) = vvh {
+                    let vp = VPAD;
+                    let vh = unsafe { std::slice::from_raw_parts((vlog.contents().as_ptr() as *const f32).add(8 * vp), 2304) };
+                    let mut ss = 0.0f32; let mut mx = 0.0f32;
+                    for i in 0..2304 { let d = fout[i] - vh[i]; ss += d * d; if d.abs() > mx { mx = d.abs(); } }
+                    eprintln!("[bisect] k={k:2} FINALHIDDEN rmse={:.5} max={:.5} d0={:.3} b0={:.3}", (ss/2304.0f32).sqrt(), mx, fout[0], vh[0]);
+                }
+            }
             if k == 1 {
+                // LAYER-0 RESIDUAL (postconv out) direct: decode Arena::vec(last_out) vs batch vec(2) row0
+                {
+                    let doff = ed.last_out.get() * 2304;
+                    let dv = unsafe { std::slice::from_raw_parts(ed.arena_ptr().add(doff), 2304) };
+                    let boff = ebs.batch_vec0() as usize + 2 * ebs.batch_cap() * 2304usize;
+                    let bv = unsafe { std::slice::from_raw_parts(ebs.arena_ptr().add(boff), 2304) };
+                    let mut ss = 0.0f32; let mut mx = 0.0f32;
+                    for i in 0..2304 { let d = dv[i] - bv[i]; ss += d * d; if d.abs() > mx { mx = d.abs(); } }
+                    eprintln!("[res0] layer0 residual rmse={:.5} max={:.5} d0..3={:.3} {:.3} {:.3} {:.3} b0..3={:.3} {:.3} {:.3} {:.3}", (ss/2304.0f32).sqrt(), mx, dv[0],dv[1],dv[2],dv[3], bv[0],bv[1],bv[2],bv[3]);
+                }
+                // CARRIED POSTCONV STATE (slot 0, channels 0..3): decode vs batch
+                {
+                    let chi = 2usize * 8 * 128 * 3;          // 2*NKV*HD*3
+                    let rd = |p: *const f32, c: usize| unsafe { std::slice::from_raw_parts(p.add(chi + c * 3), 3) };
+                    let d = ed.cs_ptr();
+                    let b = ebs.cs_ptr();
+                    let fmt = |s: &[f32]| s.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(",");
+                    for c in [0usize, 1, 2, 64, 2303] {
+                        eprintln!("[cs] c={c}: d=[{}] b=[{}]", fmt(rd(d, c)), fmt(rd(b, c)));
+                    }
+                }
+                // LAYER-0 ATTENTION OUTPUT: decode ar.attn_g (f32) vs batch b.agh (fp16), row 0
+                {
+                    let da = ed.arena_ptr();
+                    let d_attn = unsafe { std::slice::from_raw_parts(da.add(ed.ar.attn_g as usize), 2304) };
+                    let bh = unsafe { std::slice::from_raw_parts((ebs.arena_ptr() as *const u16).add(ebs.batch_agh() as usize), 2304) };
+                    let h2f = |h: u16| f32::from_bits(((h as u32) << 16) as u32);
+                    let mut ss = 0.0f32;
+                    let mut mx = 0.0f32;
+                    for i in 0..2304 { let d = d_attn[i] - h2f(bh[i]); ss += d * d; if d.abs() > mx { mx = d.abs(); } }
+                    eprintln!("[attn-out] layer0 row0 rmse={:.5} max={:.5} d0={:.3} b0={:.3}", (ss / 2304.0f32).sqrt(), mx, d_attn[0], h2f(bh[0]));
+                }
                 // sink values: b.sink region (t*NH floats), row 0 heads 0..8
                 {
                     let a = ebs.arena_ptr();
@@ -592,11 +651,6 @@ fn vdiag(o: &Opts) {
                     eprintln!("[ring] swa pos={pos}: {r:?}");
                 }
             }
-            let boff = ebs.batch_vec0() as usize + lo2 * ebs.batch_cap() * 2304usize;
-            let w = unsafe { std::slice::from_raw_parts(ebs.arena_ptr().add(boff), 2304) };
-            let rmse: f32 = (v.iter().zip(w).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / 2304.0f32).sqrt();
-            let dmax: f32 = v.iter().zip(w).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            let _ = writeln!(out, "[bisect] k={k:2} rmse={rmse:.5} max={dmax:.5} dlo={lo} d_off={doff} blo={lo2} boff={boff} d=[{:.3} {:.3} {:.3} {:.3}] b=[{:.3} {:.3} {:.3} {:.3}]", v[0],v[1],v[2],v[3],w[0],w[1],w[2],w[3]);
             let _ = out.flush();
         }
         std::process::exit(0);

@@ -1379,8 +1379,11 @@ impl Engine {
     /// dev only (vdiag): the batch scratch (swa history + batch keys) offsets
     pub fn batch_sk(&self) -> u32 { self.ba.get().sk }
     pub fn batch_sink(&self) -> u32 { self.ba.get().sink }
+    pub fn batch_agh(&self) -> u32 { self.ba.get().agh }
     /// dev only (vdiag): read pointer into the swa KV scratch (buffer 3)
     pub fn kv_swa_ptr(&self) -> *const u8 { self.kv_swa.borrow().contents().as_ptr() as *const u8 }
+    /// dev only (vdiag): the conv-state buffer (buffer 4, CS)
+    pub fn cs_ptr(&self) -> *const f32 { self.cs.contents().as_ptr() as *const f32 }
     pub fn batch_scap(&self) -> usize { EXT + self.ba.get().cap + 2 * KGUARD }
     pub fn token_at_lane(&self, l: usize, i: usize) -> u32 {
         unsafe { *((self.toks.contents().as_ptr() as *const u8).add(l * self.toks_lane()) as *const i32).add(i) as u32 }
@@ -2296,7 +2299,7 @@ impl Engine {
         }
         self.last_out.set(out); self.last_mid.set(mid);
         if std::env::var("INK_DUMPHID").is_ok() {
-            eprintln!("[dhid] b_out id={out} ip={ip}");
+            eprintln!("[dhid] b_out id={out} ip={ip} CELL={}", self.last_out.get());
         }
         out
     }
@@ -2398,6 +2401,7 @@ impl Engine {
 
     fn encode_prefill_cx(&self, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool, verify: bool) {
         assert!(t >= 1 && t <= self.chunk && p0 + t <= self.kv_capacity(), "K/V capacity: call reserve() first");
+        self.done.set(0);
         assert!(t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
         let e = Enc::new(cb);
         // the batch arena's offsets are absolute: a prefill of any lane computes in lane 0's decode arena (its logits too)
@@ -2417,6 +2421,7 @@ impl Engine {
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
         for ip in 0..LOOP_START {
+            if self.done.get() >= self.stop.get() { break; }
             // DSpark taps: the residual entering the layer-execution (visit) 5 / 23 / 41, for every token
             if ip == LOOP_START - 1 { self.tap(&e, b.vec(cur), 0, t, es); }
             cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]);
@@ -2425,17 +2430,19 @@ impl Engine {
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
         for pass in 0..N_PASS {
+            if self.done.get() >= self.stop.get() { break; }
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
+                if self.done.get() >= self.stop.get() { break; }
                 if pass == 0 && ip == LOOP_END - 1 { self.tap(&e, b.vec(cur), 1, t, es); }
                 if pass == 2 && ip == LOOP_START + 5 { self.tap(&e, b.vec(cur), 2, t, es); }
                 cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
         }
-        for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
+        for ip in LOOP_END..N_PHYS { if self.done.get() >= self.stop.get() { break; } cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
         if verify {
             // final depth-mix for EVERY row -> b.wo_y (the batch arena's spare [t][E] region)
             let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
