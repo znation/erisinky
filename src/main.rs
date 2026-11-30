@@ -1150,11 +1150,61 @@ fn vtaps(o: &Opts) {
     }
 }
 
+/// Correctness of the fused multi-sequence verify: B seqs share a prefix, then (A) sequential paged decode of
+/// D known tokens each vs (B) one fused `verify_packed` call. Per-token argmax must match.
+fn vverify(o: &Opts) {
+    use inkling::batch::{self, BatchEngine};
+    let eng = Engine::load(&o.model, o.ctx);
+    let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
+    let tk = Tokenizer::load(&eng.g);
+    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+    let toks = tk.encode(&text, true);
+    let d: usize = std::env::var("INK_D").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let b: usize = std::env::var("INK_B").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let p_len = toks.len();
+    assert!(p_len > d + 2, "prompt too short");
+    let prefix = toks.clone();
+    let p0 = p_len;
+    let known: Vec<Vec<u32>> = (0..b).map(|bi| (0..d).map(|j| (((bi * 101 + j * 37 + 11) % 1500) + 2000) as u32).collect()).collect();
+    let init_p = (p0 + d).div_ceil(batch::KV_BLK) * b + 16;
+    let swa0 = init_p.min(b * batch::SWA_RING_BLKS + 16);
+    let am = |v: &[f32]| v.iter().enumerate().fold((0usize, f32::MIN), |acc, (i, &x)| if x > acc.1 { (i, x) } else { acc }).0;
+    // A: prefill each seq into its OWN pages, then sequential paged decode of D known tokens
+    let mut a: Vec<Vec<u32>> = vec![Vec::new(); b];
+    {
+        let mut bea = BatchEngine::try_new(&eng, b, o.ctx, swa0, init_p, true, max_mem).unwrap();
+        let pfit: Vec<(usize, &[u32], usize)> = (0..b).map(|bi| (bi, prefix.as_slice(), o.ctx)).collect();
+        let (mut sa, _, _) = bea.prefill_packed(&pfit, None);
+        let tseq = std::time::Instant::now();
+        for j in 0..d {
+            for (bi, s) in sa.iter_mut().enumerate() { s.next_tok = known[bi][j]; }
+            let lgs = bea.step_logits(&mut sa);
+            for bi in 0..b { a[bi].push(am(&lgs[bi]) as u32); }
+        }
+        let seq_ms = tseq.elapsed().as_secs_f64() * 1e3;
+        eprintln!("[vverify] sequential: {seq_ms:.2} ms for {b}x{d} tokens");
+    }
+    // B: same per-seq prefill, then ONE fused verify of the same D known tokens per seq
+    let mut beb = BatchEngine::try_new(&eng, b, o.ctx, swa0, init_p, true, max_mem).unwrap();
+    let pfit: Vec<(usize, &[u32], usize)> = (0..b).map(|bi| (bi, prefix.as_slice(), o.ctx)).collect();
+    let (mut sb, _, _) = beb.prefill_packed(&pfit, None);
+    let items: Vec<(usize, usize, &[u32])> = (0..b).map(|bi| (bi, p0, known[bi].as_slice())).collect();
+    let tver = std::time::Instant::now();
+    let v = beb.verify_packed(&mut sb, &items);
+    let ver_ms = tver.elapsed().as_secs_f64() * 1e3;
+    eprintln!("[vverify] fused verify: {ver_ms:.2} ms for {b}x{d} = {} tokens", b*d);
+    let (mut ok, mut tot) = (0, 0);
+    for bi in 0..b { for j in 0..d { tot += 1; if a[bi][j] == v[bi][j] { ok += 1; } else { eprintln!("[vverify] seq {bi} j {j}: seq={} verify={} XX", a[bi][j], v[bi][j]); } } }
+    eprintln!("[vverify] B={b} D={d} p0={p0}: {ok}/{tot} per-token argmax match");
+    println!("[vverify] {ok}/{tot}");
+}
+
 fn main() {
     let (cmd, o) = parse();
     match cmd.as_str() {
         "check" => check(&o),
         "vrow" => vrow(&o),
+        "vverify" => vverify(&o),
         "vrows" => vrows(&o),
         "vtaps" => vtaps(&o),
         "debug" => debug(&o),

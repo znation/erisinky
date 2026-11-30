@@ -1105,7 +1105,7 @@ impl<'a> BatchEngine<'a> {
                     t_sum += p.len();
                     k += 1;
                 }
-                self.run_packed_chunk(&mut slots, &items, t_sum, sample, need_slice);
+                self.run_packed_chunk(&mut slots, &items, t_sum, sample, need_slice, false);
             }
         }
         // Immediately shrink activation arena back down to decode size!
@@ -1199,8 +1199,8 @@ impl<'a> BatchEngine<'a> {
 
     fn run_packed_chunk(
         &mut self, slots: &mut [SeqSlot], items: &[(usize, usize, &[u32], bool)],
-        t_tot: usize, sample: Option<SampleCfg>, need_slice: bool,
-    ) {
+        t_tot: usize, sample: Option<SampleCfg>, need_slice: bool, verify: bool,
+    ) -> Option<Vec<u32>> {
         let eng = self.eng;
         let nseq = items.len();
         // Ensure paged KV capacity for all tokens in this chunk
@@ -1271,6 +1271,7 @@ impl<'a> BatchEngine<'a> {
         let o_full_pt = take_m(nseq * mfb);
         let o_qtiles = take_m(qtiles.len() * 4);
         let o_last = take_m(last_indices.len().max(1));
+        let o_all = if verify { take_m(t_tot) } else { 0 };
         let pmeta = eng.gpu.buffer(mo.max(16) * 4);
         let mp = pmeta.contents().as_ptr() as *mut u32;
         unsafe {
@@ -1288,9 +1289,11 @@ impl<'a> BatchEngine<'a> {
                 for j in 0..4 { *mp.add(o_qtiles + i * 4 + j) = q[j]; }
             }
             for (i, &li) in last_indices.iter().enumerate() { *mp.add(o_last + i) = li; }
+            if verify { for i in 0..t_tot { *mp.add(o_all + i) = i as u32; } }
         }
 
-        let out_tok_buf = eng.gpu.buffer(finished_slots.len().max(16) * 4);
+        let n_out = if verify { t_tot } else { finished_slots.len() };
+        let out_tok_buf = eng.gpu.buffer(n_out.max(16) * 4);
         let cb = eng.gpu.cmd();
         let e = Enc::new(&cb);
         e.buf(&eng.w, 0, 0);
@@ -1333,7 +1336,32 @@ impl<'a> BatchEngine<'a> {
 
         // Compute first predicted token for every prompt that finished in this chunk
         let n_fin = finished_slots.len();
-        if n_fin > 0 {
+        if verify {
+            // fused per-token verify: output-mix + lm_head + argmax for ALL t_tot packed rows (identity gather),
+            // writing the per-row target argmax to out_tok_buf. No single-lane round trips: one packed forward.
+            let mut s_off = [0u32; 6];
+            let mut st: Vec<u32> = blocks.iter().map(|&v| d.vec(v)).collect();
+            st.push(d.vec(cur));
+            for (i, &v) in st.iter().enumerate() { s_off[i] = v; }
+            let oma = OutMixGatherArgs {
+                n_s: st.len() as u32, s: t_tot as u32, s_off,
+                q_off: eng.output_res_query, norm_off: eng.output_norm, hout_off: d.fh, last_idx_off: o_all as u32,
+                eps: eng.eps, pad0: 0, pad1: 0, pad2: 0,
+            };
+            self.go(&e, C_OMIX, "k_out_mix_gather", &oma, (t_tot, 1, 1), 32);
+            e.buf(&out_tok_buf, 0, 6);
+            let w = &eng.output;
+            let nvch = eng.n_vocab.div_ceil(LM_VCHUNK);
+            let la = LmHeadArgs {
+                w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty,
+                n_vocab: eng.n_vocab as u32, k: w.k, xh_off: d.fh, part_off: d.am_part,
+                b: t_tot as u32, nvch: nvch as u32, vstart: 0, vcount: 0,
+            };
+            if t_tot > 64 { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg8", &la, (t_tot.div_ceil(128), nvch, 1), 256); }
+            else { self.go(&e, C_LMHEAD, "k_lmhead_argmax_sg4", &la, (1, nvch, 1), 128); }
+            let aa = ArgmaxBatchArgs { part_off: d.am_part, nvch: nvch as u32, out_base: 0, pad: 0 };
+            self.go(&e, C_ARGMAX, "k_argmax_batch", &aa, (t_tot, 1, 1), 128);
+        } else if n_fin > 0 {
             let mut s_off = [0u32; 6];
             let mut st: Vec<u32> = blocks.iter().map(|&v| d.vec(v)).collect();
             st.push(d.vec(cur));
@@ -1393,14 +1421,33 @@ impl<'a> BatchEngine<'a> {
         cb.commit();
         cb.waitUntilCompleted();
 
+        let otp = out_tok_buf.contents().as_ptr() as *const i32;
+        if verify {
+            // caller owns the commit: return the per-packed-row target argmax (row -> (seq, local pos) via items)
+            return Some((0..t_tot).map(|i| unsafe { *otp.add(i) as u32 }).collect());
+        }
         for &(si, p0, toks, _) in items {
             slots[si].pos = p0 + toks.len();
             slots[si].suf = p0 + toks.len();
         }
-        let otp = out_tok_buf.contents().as_ptr() as *const i32;
         for (i, &si) in finished_slots.iter().enumerate() {
             slots[si].next_tok = unsafe { *otp.add(i) as u32 };
         }
+        None
+    }
+
+    /// Fused multi-sequence per-token verify (the batched 4-way spec verify). Runs the d draft tokens of each
+    /// `(seq, p0, toks)` in ONE packed paged forward and returns, per item, the target's argmax at positions
+    /// p0..p0+d-1 (row i predicts p0+i+1). The anchor at p0-1 must already be committed in the seq's KV + conv
+    /// state. No commit here: the caller accepts the prefix and advances pos/cs.
+    pub fn verify_packed(&mut self, seqs: &mut [SeqSlot], items: &[(usize, usize, &[u32])]) -> Vec<Vec<u32>> {
+        let t_tot: usize = items.iter().map(|i| i.2.len()).sum();
+        let ri: Vec<(usize, usize, &[u32], bool)> = items.iter().map(|&(s, p, t)| (s, p, t, false)).collect();
+        let per = self.run_packed_chunk(seqs, &ri, t_tot, None, false, true).expect("verify_packed row argmax");
+        let mut out = Vec::with_capacity(items.len());
+        let mut off = 0usize;
+        for &(_, _, toks) in items { out.push(per[off..off + toks.len()].to_vec()); off += toks.len(); }
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
