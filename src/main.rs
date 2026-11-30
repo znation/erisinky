@@ -1189,8 +1189,20 @@ fn vverify(o: &Opts) {
     let pfit: Vec<(usize, &[u32], usize)> = (0..b).map(|bi| (bi, prefix.as_slice(), o.ctx)).collect();
     let (mut sb, _, _) = beb.prefill_packed(&pfit, None);
     let items: Vec<(usize, usize, &[u32])> = (0..b).map(|bi| (bi, p0, known[bi].as_slice())).collect();
+    let tapsbuf = eng.gpu.buffer(4 * 64 * 2304 * 4);
+    *eng.taps.borrow_mut() = Some(tapsbuf.clone());
+    eng.taps_rows.set(64);
     let tver = std::time::Instant::now();
     let v = beb.verify_packed(&mut sb, &items);
+    {
+        let tp = tapsbuf.contents().as_ptr() as *const f32;
+        for sl in 0..4 {
+            let b = unsafe { std::slice::from_raw_parts(tp.add(sl * 64 * 2304), 2304) };
+            let (mut mn, mut mx, mut nan) = (f32::MAX, f32::MIN, 0);
+            for &x in b { if x.is_nan() { nan += 1; } else { mn = mn.min(x); mx = mx.max(x); } }
+            eprintln!("[vtap] slot {sl} row0: nan={nan} min={mn:.3} max={mx:.3} head={:?}", &b[..4]);
+        }
+    }
     let ver_ms = tver.elapsed().as_secs_f64() * 1e3;
     eprintln!("[vverify] fused verify: {ver_ms:.2} ms for {b}x{d} = {} tokens", b*d);
     let (mut ok, mut tot) = (0, 0);

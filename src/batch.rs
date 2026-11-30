@@ -101,7 +101,7 @@ struct PackedAttnArgs {
 struct OutMixGatherArgs {
     n_s: u32, s: u32, s_off: [u32; 6],
     q_off: u32, norm_off: u32, hout_off: u32, last_idx_off: u32,
-    eps: f32, pad0: u32, pad1: u32, pad2: u32,
+    eps: f32, tap_off: u32, pad1: u32, pad2: u32,
 }
 
 // ----------------------------------------------------------------------------- Sampling & stats
@@ -1348,10 +1348,14 @@ impl<'a> BatchEngine<'a> {
             let mut st: Vec<u32> = blocks.iter().map(|&v| d.vec(v)).collect();
             st.push(d.vec(cur));
             for (i, &v) in st.iter().enumerate() { s_off[i] = v; }
+            let taps = eng.taps.borrow().clone();
+            let tr = eng.taps_rows.get();
+            let tap_off = if taps.is_some() { (3 * tr * E) as u32 } else { 0 };
+            if let Some(t) = &taps { e.buf(t, 0, 8); } else { e.buf(&self.act, 0, 8); }
             let oma = OutMixGatherArgs {
                 n_s: st.len() as u32, s: t_tot as u32, s_off,
                 q_off: eng.output_res_query, norm_off: eng.output_norm, hout_off: d.fh, last_idx_off: o_all as u32,
-                eps: eng.eps, pad0: 0, pad1: 0, pad2: 0,
+                eps: eng.eps, tap_off, pad1: 0, pad2: 0,
             };
             self.go(&e, C_OMIX, "k_out_mix_gather", &oma, (t_tot, 1, 1), 32);
             e.buf(&out_tok_buf, 0, 6);
@@ -1374,8 +1378,9 @@ impl<'a> BatchEngine<'a> {
             let oma = OutMixGatherArgs {
                 n_s: st.len() as u32, s: n_fin as u32, s_off,
                 q_off: eng.output_res_query, norm_off: eng.output_norm, hout_off: d.fh, last_idx_off: o_last as u32,
-                eps: eng.eps, pad0: 0, pad1: 0, pad2: 0,
+                eps: eng.eps, tap_off: 0, pad1: 0, pad2: 0,
             };
+            e.buf(&self.act, 0, 8);
             self.go(&e, C_OMIX, "k_out_mix_gather", &oma, (n_fin, 1, 1), 32);
             e.buf(&out_tok_buf, 0, 6);
             let w = &eng.output;

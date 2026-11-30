@@ -1589,10 +1589,11 @@ kernel void k_packed_attn_h(device const uchar * PB [[buffer(1)]], device float 
 struct OutMixGatherArgs {
     uint nS, S, s_off[6];
     uint q_off, norm_off, hout_off, last_idx_off;
-    float eps; uint pad0, pad1, pad2;
+    float eps; uint tap_off, pad1, pad2;
 };
 kernel void k_out_mix_gather(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]],
                              constant OutMixGatherArgs & a [[buffer(5)]], device const uint * META [[buffer(7)]],
+                             device float * TAP [[buffer(8)]],
                              uint s [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint tok = META[a.last_idx_off + s];
     const ulong toff = (ulong) tok * E;
@@ -1624,9 +1625,12 @@ kernel void k_out_mix_gather(device const uchar * PB [[buffer(1)]], device float
     const float rw = rsqrt(nn / E + a.eps);
     device const float4 * nw = (device const float4 *) (PB + a.norm_off);
     device half4 * out = (device half4 *) ((device half *) (A + a.hout_off) + (ulong) s * E);
+    device float4 * tap = (device float4 *) (TAP + a.tap_off + (ulong) s * E);
     for (uint k = lane; k < E / 4; k += 32) {
         float4 o = 0;
         for (uint i = 0; i < nS; i++) o += al[i] * ((device const float4 *) (A + a.s_off[i] + toff))[k];
-        out[k] = half4(o * rw * nw[k]);
+        float4 val = o * rw * nw[k];
+        out[k] = half4(val);
+        if (a.tap_off) tap[k] = val;
     }
 }
