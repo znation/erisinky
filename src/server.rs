@@ -308,6 +308,55 @@ struct Active {
 const PF_CHUNK: usize = 512;
 const MAX_CKPTS: usize = 2;
 
+/// Opt-in adaptive prefill chunking (`INK_PREFILL_ADAPT=1`). The 512-token chunk is what four K/V caches, their
+/// prompt checkpoints and a batch arena fit beside on a 16 GB machine; a lone request has most of that memory to
+/// itself, and a bigger chunk amortizes the per-chunk overhead (the ragged MoE tiles fill better and there are fewer
+/// layer schedules), so a prefill admitted while at most one other lane is decoding uses the largest chunk the GPU's
+/// working-set budget allows, up to `INK_PREFILL_CHUNK` (default: the engine's chunk, 4096). Prefills admitted with
+/// three other lanes busy (i.e. all four lanes active) keep the proven 512-token chunk. Off by default.
+struct PfChunk { on: bool, want: usize, headroom: u64 }
+
+impl PfChunk {
+    fn from_env(eng: &Engine) -> PfChunk {
+        let on = std::env::var("INK_PREFILL_ADAPT").map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
+        let base = PF_CHUNK.min(eng.chunk);
+        let want = std::env::var("INK_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(eng.chunk);
+        let want = (want.min(eng.chunk) / 64 * 64).max(base);
+        let headroom = std::env::var("INK_PREFILL_HEADROOM").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(256) << 20;
+        if std::env::var("INK_PREFILL_DEBUG").is_ok() {
+            eprintln!("[prefill] adapt={} want={want} headroom={} MiB | gpu {:.2} of {:.2} GiB | footprint {:.2} GiB",
+                      on, headroom >> 20, eng.gpu.allocated() as f64 / (1u64 << 30) as f64,
+                      eng.gpu.working_set() as f64 / (1u64 << 30) as f64, crate::metal::process_footprint() as f64 / (1u64 << 30) as f64);
+        }
+        PfChunk { on, want, headroom }
+    }
+    /// Chunk for a prefill admitted while `busy` other lanes are decoding.
+    fn pick(&self, eng: &Engine, busy: usize) -> usize {
+        let base = PF_CHUNK.min(eng.chunk);
+        if !self.on || self.want <= base { return base; }
+        let cap = match busy { 0 | 1 => self.want, 2 => (self.want * 3 / 4).max(base), _ => base };
+        let mut best = base;
+        let mut c = base;
+        while c + 64 <= cap {
+            c += 64;
+            if self.fits(eng, c) { best = c; }
+        }
+        if std::env::var("INK_PREFILL_DEBUG").is_ok() && best > base {
+            eprintln!("[prefill] busy={busy} chunk={best} of cap {cap}: {} MiB arena, gpu {:.2} of {:.2} GiB, footprint {:.2} GiB",
+                      eng.batch_bytes(best) >> 20, eng.gpu.allocated() as f64 / (1u64 << 30) as f64,
+                      eng.gpu.working_set() as f64 / (1u64 << 30) as f64, crate::metal::process_footprint() as f64 / (1u64 << 30) as f64);
+        }
+        best
+    }
+    /// Would a batch arena of `t` tokens fit? The current arena is already part of `used`; `ensure_batch` allocates the
+    /// new buffer before dropping the old one, so the peak adds the whole new arena. Both the driver's allocation count
+    /// and the process footprint matter (the four lanes' prompt checkpoints live outside Metal).
+    fn fits(&self, eng: &Engine, t: usize) -> bool {
+        let used = eng.gpu.allocated().max(crate::metal::process_footprint());
+        used + eng.batch_bytes(t) as u64 + self.headroom <= eng.gpu.working_set()
+    }
+}
+
 fn common_prefix(a: &[u32], b: &[u32]) -> usize { a.iter().zip(b).take_while(|(x, y)| x == y).count() }
 
 fn ckpt_hash(b: &[u8]) -> u64 {
@@ -352,14 +401,15 @@ fn lane_done(l: &Lane, ctx: usize) -> bool {
 
 /// Feed a prompt into a lane. `base` tokens are already in its K/V cache and the caller has
 /// restored the conv state for exactly that prefix. Snapshots are taken after the prefill chunks.
-fn prefill(eng: &Engine, lane: &mut Lane, li: usize, toks: &[u32], base: usize, snap_at: usize) -> Result<u32, String> {
-    eng.ensure_batch(PF_CHUNK.min(eng.chunk));
+fn prefill(eng: &Engine, pf: &PfChunk, lane: &mut Lane, li: usize, toks: &[u32], base: usize, snap_at: usize, busy: usize) -> Result<u32, String> {
+    let chunk = pf.pick(eng, busy).min(eng.chunk);
+    eng.ensure_batch(chunk);
     lane.tokens = toks.to_vec();
     lane.pos = base;
     eng.set_tokens_seq(li, 0, toks);
     let mut p = base;
     while p < toks.len() {
-        let mut t = (toks.len() - p).min(PF_CHUNK).min(eng.chunk);
+        let mut t = (toks.len() - p).min(chunk);
         // stop exactly at the system-prefix boundary to snapshot the shared part once
         if snap_at > p && snap_at < p + t { t = snap_at - p; }
         let last = p + t == toks.len();
@@ -408,6 +458,7 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
     let dummy = tk.eos;
     eng.reserve(o.ctx, false);
     eng.ensure_batch(PF_CHUNK.min(eng.chunk));
+    let pf = PfChunk::from_env(&eng);
     let mut lanes: Vec<Lane> = (0..4).map(|i| {
         eng.set_tokens_seq(i, 0, &[dummy]);
         Lane { tokens: vec![dummy], pos: 0, act: None, used: 0, checkpoints: Vec::new() }
@@ -474,6 +525,7 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
                 eprintln!("[cache] job n={n} sys={sys_n} base={base} src={best_src:?} dst={li} ckpt={hs} lane_ckpts={:?}",
                           lanes.iter().map(|l| l.checkpoints.iter().map(|c| (c.len, format!("{:x}", ckpt_hash(&c.cs) & 0xffff))).collect::<Vec<_>>()).collect::<Vec<_>>());
             }
+            let busy = lanes.iter().enumerate().filter(|&(i, l)| i != li && l.act.is_some()).count();
             let lane = &mut lanes[li];
             lane.used = tick;
             if let (Some(src), Some((cs, swa))) = (best_src, ckpt) {
@@ -488,7 +540,7 @@ fn engine_thread(o: &ServeOpts, jobs: Receiver<Job>, ready: Sender<Result<usize,
                 lane.checkpoints.clear();
             }
             let tp = Instant::now();
-            let first = match prefill(&eng, lane, li, &toks, base, sys_n) {
+            let first = match prefill(&eng, &pf, lane, li, &toks, base, sys_n, busy) {
                 Ok(t) => t,
                 Err(e) => {
                     lane.tokens = vec![dummy]; lane.pos = 0; lane.checkpoints.clear();
